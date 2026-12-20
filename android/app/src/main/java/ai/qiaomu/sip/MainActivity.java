@@ -82,6 +82,11 @@ public final class MainActivity extends Activity {
     }
     private void renderFeeds() {
         row("＋ 添加 RSS / Atom 订阅", "输入 HTTPS 地址", () -> promptFeed());
+        row("导入 OPML 订阅列表", "通过系统文件选择器导入桌面端订阅", () -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(pick, 43);
+        });
         row("↻ 更新全部", "拉取已订阅源的新文章", () -> {
             try (Cursor c = db.rawQuery("SELECT url FROM feeds", null)) {
                 while (c.moveToNext()) fetch(c.getString(0));
@@ -198,13 +203,41 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != 42 || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == 43) { importOpml(data.getData()); return; }
+        if (request != 42) return;
         Uri uri = data.getData();
         getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         android.content.ContentValues book = new android.content.ContentValues();
         book.put("uri", uri.toString()); book.put("title", uri.getLastPathSegment());
         db.insertWithOnConflict("books", null, book, SQLiteDatabase.CONFLICT_REPLACE);
         show("书库");
+    }
+    private void importOpml(Uri file) {
+        io.execute(() -> {
+            try (InputStream input = getContentResolver().openInputStream(file)) {
+                DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+                factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+                factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+                factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+                NodeList outlines = factory.newDocumentBuilder().parse(input).getElementsByTagName("outline");
+                int imported = 0;
+                for (int i = 0; i < outlines.getLength(); i++) {
+                    Element outline = (Element) outlines.item(i);
+                    String address = outline.getAttribute("xmlUrl");
+                    if (!address.startsWith("https://")) continue;
+                    android.content.ContentValues feed = new android.content.ContentValues();
+                    feed.put("url", address);
+                    String label = outline.getAttribute("title");
+                    if (label.isEmpty()) label = outline.getAttribute("text");
+                    feed.put("title", label.isEmpty() ? address : label);
+                    db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_IGNORE);
+                    imported++;
+                }
+                int total = imported;
+                runOnUiThread(() -> { toast("已导入 " + total + " 个 HTTPS 订阅；点更新全部获取文章"); show("阅读"); });
+            } catch (Exception error) { runOnUiThread(() -> toast("OPML 导入失败：" + error.getMessage())); }
+        });
     }
     private void openBook(String location, String title) {
         io.execute(() -> {
