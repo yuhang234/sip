@@ -40,15 +40,21 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        db = new SQLiteOpenHelper(this, "sip-mobile.db", null, 2) {
+        db = new SQLiteOpenHelper(this, "sip-mobile.db", null, 4) {
             @Override public void onCreate(SQLiteDatabase d) {
                 d.execSQL("CREATE TABLE feeds(url TEXT PRIMARY KEY, title TEXT NOT NULL)");
                 d.execSQL("CREATE TABLE entries(url TEXT PRIMARY KEY, feed TEXT, title TEXT, body TEXT, saved INTEGER DEFAULT 0, read INTEGER DEFAULT 0)");
                 d.execSQL("CREATE TABLE books(uri TEXT PRIMARY KEY, title TEXT NOT NULL)");
-                d.execSQL("CREATE TABLE vocabulary(word TEXT PRIMARY KEY, context TEXT, created INTEGER NOT NULL)");
+                d.execSQL("CREATE TABLE vocabulary(word TEXT PRIMARY KEY, context TEXT, created INTEGER NOT NULL, due INTEGER DEFAULT 0, interval_days INTEGER DEFAULT 0)");
+                d.execSQL("CREATE TABLE media(url TEXT PRIMARY KEY, title TEXT, feed TEXT)");
             }
             @Override public void onUpgrade(SQLiteDatabase d, int oldVersion, int newVersion) {
                 if (oldVersion < 2) d.execSQL("CREATE TABLE vocabulary(word TEXT PRIMARY KEY, context TEXT, created INTEGER NOT NULL)");
+                if (oldVersion < 3) d.execSQL("CREATE TABLE media(url TEXT PRIMARY KEY, title TEXT, feed TEXT)");
+                if (oldVersion < 4) {
+                    d.execSQL("ALTER TABLE vocabulary ADD COLUMN due INTEGER DEFAULT 0");
+                    d.execSQL("ALTER TABLE vocabulary ADD COLUMN interval_days INTEGER DEFAULT 0");
+                }
             }
         }.getWritableDatabase();
         show("阅读");
@@ -144,15 +150,33 @@ public final class MainActivity extends Activity {
                         Element linkNode = first(item, "link");
                         String link = linkNode == null ? "" : linkNode.getAttribute("href");
                         if (link.isEmpty()) link = value(item, "link");
-                        if (!link.startsWith("https://")) continue;
-                        android.content.ContentValues entry = new android.content.ContentValues();
-                        entry.put("url", link); entry.put("feed", address);
-                        entry.put("title", value(item, "title"));
-                        String body = value(item, "description");
-                        if (body.isEmpty()) body = value(item, "summary");
-                        if (body.isEmpty()) body = value(item, "content");
-                        entry.put("body", Html.fromHtml(body, Html.FROM_HTML_MODE_COMPACT).toString());
-                        db.insertWithOnConflict("entries", null, entry, SQLiteDatabase.CONFLICT_IGNORE);
+                        if (link.startsWith("https://")) {
+                            android.content.ContentValues entry = new android.content.ContentValues();
+                            entry.put("url", link); entry.put("feed", address);
+                            entry.put("title", value(item, "title"));
+                            String body = value(item, "description");
+                            if (body.isEmpty()) body = value(item, "summary");
+                            if (body.isEmpty()) body = value(item, "content");
+                            entry.put("body", Html.fromHtml(body, Html.FROM_HTML_MODE_COMPACT).toString());
+                            db.insertWithOnConflict("entries", null, entry, SQLiteDatabase.CONFLICT_IGNORE);
+                        }
+                        Element enclosure = first(item, "enclosure");
+                        String mediaUrl = enclosure == null ? "" : enclosure.getAttribute("url");
+                        if (mediaUrl.isEmpty()) {
+                            NodeList links = item.getElementsByTagName("link");
+                            for (int j = 0; j < links.getLength(); j++) {
+                                Element candidate = (Element) links.item(j);
+                                if ("enclosure".equals(candidate.getAttribute("rel"))) {
+                                    mediaUrl = candidate.getAttribute("href"); break;
+                                }
+                            }
+                        }
+                        if (mediaUrl.startsWith("https://")) {
+                            android.content.ContentValues media = new android.content.ContentValues();
+                            media.put("url", mediaUrl); media.put("feed", address);
+                            media.put("title", value(item, "title"));
+                            db.insertWithOnConflict("media", null, media, SQLiteDatabase.CONFLICT_IGNORE);
+                        }
                     }
                 } finally { conn.disconnect(); }
                 runOnUiThread(() -> { toast("更新完成"); if (section.equals("阅读")) show("阅读"); });
@@ -220,14 +244,7 @@ public final class MainActivity extends Activity {
             Uri media = data.getData();
             getContentResolver().takePersistableUriPermission(media, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             show("音视频");
-            VideoView player = new VideoView(this);
-            activePlayer = player;
-            content.addView(player, 1, new LinearLayout.LayoutParams(-1, (int) (240 * getResources().getDisplayMetrics().density)));
-            player.setVideoURI(media);
-            android.widget.MediaController controls = new android.widget.MediaController(this);
-            controls.setAnchorView(player); player.setMediaController(controls);
-            player.setOnPreparedListener(mp -> { mp.setScreenOnWhilePlaying(true); player.start(); controls.show(4000); });
-            player.setOnErrorListener((mp, what, extra) -> { toast("无法播放此格式"); return true; });
+            playMedia(media);
             return;
         }
         if (request != 42) return;
@@ -278,7 +295,11 @@ public final class MainActivity extends Activity {
             io.execute(() -> {
                 try {
                     BookReader.Epub epub = BookReader.loadEpub(this, Uri.parse(location));
-                    runOnUiThread(() -> new BookReader(this, content, () -> show("书库")).showEpub(epub, 0));
+                    runOnUiThread(() -> {
+                        if (!section.equals("书库")) return;
+                        activeReader = new BookReader(this, content, () -> show("书库"));
+                        activeReader.showEpub(epub, 0);
+                    });
                 } catch (Exception error) { runOnUiThread(() -> toast("EPUB 无法打开：" + error.getMessage())); }
             });
             return;
@@ -295,29 +316,59 @@ public final class MainActivity extends Activity {
         });
     }
     private void renderMedia() {
+        row("＋ 添加播客 RSS", "从订阅页添加播客地址，更新后节目在此显示", () -> promptFeed());
         row("＋ 打开本机音视频", "系统文件选择器支持设备中的音频与视频", () -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
             pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"audio/*", "video/*"});
             startActivityForResult(pick, 44);
         });
-        row("播放说明", "支持暂停与进度拖动；离开播放页会停止。字幕与播客订阅仍待接入", () -> {});
+        try (Cursor c = db.rawQuery("SELECT url,title FROM media ORDER BY rowid DESC LIMIT 200", null)) {
+            while (c.moveToNext()) {
+                String url = c.getString(0), title = c.getString(1);
+                row("▶ " + title, "播客节目", () -> playMedia(Uri.parse(url)));
+            }
+        }
+        row("播放说明", "支持 RSS 播客节目及本地音视频；离开播放页会停止。字幕与后台播放仍待接入", () -> {});
+    }
+    private void playMedia(Uri uri) {
+        if (activePlayer != null) activePlayer.stopPlayback();
+        VideoView player = new VideoView(this); activePlayer = player;
+        content.addView(player, 0, new LinearLayout.LayoutParams(-1, (int) (240 * getResources().getDisplayMetrics().density)));
+        player.setVideoURI(uri);
+        android.widget.MediaController controls = new android.widget.MediaController(this);
+        controls.setAnchorView(player); player.setMediaController(controls);
+        player.setOnPreparedListener(mp -> { mp.setScreenOnWhilePlaying(true); player.start(); controls.show(4000); });
+        player.setOnErrorListener((mp, what, extra) -> { toast("无法播放此格式"); return true; });
     }
     private void renderVocabulary() {
         row("＋ 收藏英文生词", "输入单词和语境", () -> promptWord(""));
-        try (Cursor c = db.rawQuery("SELECT word,context FROM vocabulary ORDER BY created DESC", null)) {
+        try (Cursor c = db.rawQuery("SELECT word,context,interval_days,due FROM vocabulary ORDER BY due ASC,created DESC", null)) {
             while (c.moveToNext()) {
                 String word = c.getString(0), context = c.getString(1);
-                row(word, context, () -> new AlertDialog.Builder(this).setTitle(word)
-                        .setMessage(context).setPositiveButton("查词", (d, w) -> {
+                int interval = c.getInt(2); long due = c.getLong(3);
+                row(word, (due <= System.currentTimeMillis() ? "待复习 · " : "下次复习稍后 · ") + context,
+                        () -> new AlertDialog.Builder(this).setTitle(word)
+                        .setMessage(context + "\n已复习间隔：" + interval + " 天")
+                        .setPositiveButton("记住了", (d, w) -> scheduleWord(word, Math.min(365, interval == 0 ? 1 : interval * 2)))
+                        .setNeutralButton("再复习", (d, w) -> scheduleWord(word, 0))
+                        .setNegativeButton("更多", (d, w) -> new AlertDialog.Builder(this).setTitle(word)
+                        .setItems(new String[]{"联网查词", "删除"}, (dialog, which) -> {
+                            if (which == 1) {
+                                db.delete("vocabulary", "word=?", new String[]{word}); show("生词"); return;
+                            }
                             Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
                             intent.putExtra("query", "define " + word);
                             try { startActivity(intent); } catch (Exception error) { toast("未安装搜索应用"); }
-                        }).setNeutralButton("删除", (d, w) -> {
-                            db.delete("vocabulary", "word=?", new String[]{word}); show("生词");
-                        }).setNegativeButton("关闭", null).show());
+                        }).show()).show());
             }
         }
+    }
+    private void scheduleWord(String word, int days) {
+        long delay = days == 0 ? 60_000L : days * 86_400_000L;
+        db.execSQL("UPDATE vocabulary SET due=?,interval_days=? WHERE word=?",
+                new Object[]{System.currentTimeMillis() + delay, days, word});
+        show("生词");
     }
     private void promptWord(String context) {
         EditText input = new EditText(this); input.setHint("English word");

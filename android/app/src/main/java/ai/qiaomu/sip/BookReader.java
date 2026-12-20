@@ -10,8 +10,11 @@ import android.text.Html;
 import android.view.View;
 import android.widget.Button;
 import android.widget.ImageView;
+import android.widget.EditText;
+import android.app.AlertDialog;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.webkit.WebView;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -32,6 +35,8 @@ final class BookReader {
     private final Runnable back;
     private PdfRenderer pdf;
     private ParcelFileDescriptor descriptor;
+    private String pdfKey;
+    private WebView chapterView;
     BookReader(Activity activity, LinearLayout view, Runnable back) {
         this.activity = activity; this.view = view; this.back = back;
     }
@@ -45,12 +50,14 @@ final class BookReader {
         text.setTextIsSelectable(true); view.addView(text);
     }
     void openPdf(Uri uri) throws Exception {
+        pdfKey = uri.toString();
         descriptor = activity.getContentResolver().openFileDescriptor(uri, "r");
         if (descriptor == null) throw new IllegalArgumentException("文件不存在");
         pdf = new PdfRenderer(descriptor);
         page(0);
     }
     void close() {
+        if (chapterView != null) { chapterView.destroy(); chapterView = null; }
         try { if (pdf != null) pdf.close(); } catch (Exception ignored) {}
         try { if (descriptor != null) descriptor.close(); } catch (Exception ignored) {}
     }
@@ -69,6 +76,18 @@ final class BookReader {
         }
         if (number > 0) button("上一页", () -> page(number - 1));
         if (number + 1 < pdf.getPageCount()) button("下一页", () -> page(number + 1));
+        String key = pdfKey + "#page=" + number;
+        String note = activity.getPreferences(Activity.MODE_PRIVATE).getString(key, "");
+        if (!note.isEmpty()) caption("页注：" + note);
+        button("记录本机页注", () -> {
+            EditText input = new EditText(activity); input.setText(note);
+            new AlertDialog.Builder(activity).setTitle("第 " + (number + 1) + " 页笔记")
+                    .setView(input).setPositiveButton("保存", (dialog, which) -> {
+                        activity.getPreferences(Activity.MODE_PRIVATE).edit()
+                                .putString(key, input.getText().toString()).apply();
+                        page(number);
+                    }).setNegativeButton("取消", null).show();
+        });
     }
 
     static final class Epub {
@@ -122,7 +141,26 @@ final class BookReader {
             markup = markup.replaceAll("(?is)<(script|style|svg|iframe)\\b[^>]*>.*?</\\1>", "");
             String plain = Html.fromHtml(markup, Html.FROM_HTML_MODE_COMPACT).toString().trim();
             if (!plain.isEmpty()) {
-                book.names.add("第 " + (book.names.size() + 1) + " 章"); book.bodies.add(plain);
+                // Embedded EPUB images are rendered from this archive only, without web access.
+                java.util.regex.Matcher images = java.util.regex.Pattern.compile("(?i)(<img\\b[^>]*?src\\s*=\\s*['\"])([^'\"]+)(['\"])").matcher(markup);
+                StringBuffer html = new StringBuffer();
+                while (images.find()) {
+                    String src = images.group(2).split("#", 2)[0];
+                    String folder = joined.contains("/") ? joined.substring(0, joined.lastIndexOf('/') + 1) : "";
+                    String imagePath = java.nio.file.Paths.get(folder, src).normalize().toString().replace('\\', '/');
+                    byte[] bytes = files.get(imagePath);
+                    String replacement = images.group();
+                    if (bytes != null && bytes.length < 2_000_000 && imagePath.matches("(?i).*\\.(png|jpg|jpeg|gif|webp)")) {
+                        String mime = imagePath.toLowerCase(Locale.ROOT).endsWith(".png") ? "image/png" :
+                                imagePath.toLowerCase(Locale.ROOT).endsWith(".gif") ? "image/gif" :
+                                imagePath.toLowerCase(Locale.ROOT).endsWith(".webp") ? "image/webp" : "image/jpeg";
+                        replacement = images.group(1) + "data:" + mime + ";base64," +
+                                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) + images.group(3);
+                    }
+                    images.appendReplacement(html, java.util.regex.Matcher.quoteReplacement(replacement));
+                }
+                images.appendTail(html);
+                book.names.add("第 " + (book.names.size() + 1) + " 章"); book.bodies.add(html.toString());
             }
         }
         if (book.bodies.isEmpty()) throw new IllegalArgumentException("未找到可阅读的章节");
@@ -137,9 +175,20 @@ final class BookReader {
         return factory.newDocumentBuilder().parse(new java.io.ByteArrayInputStream(bytes));
     }
     void showEpub(Epub book, int index) {
+        if (chapterView != null) chapterView.destroy();
         view.removeAllViews(); button("← 书库", back);
         caption(book.names.get(index) + " / " + book.bodies.size());
-        caption(book.bodies.get(index));
+        WebView chapter = new WebView(activity);
+        chapterView = chapter;
+        chapter.getSettings().setJavaScriptEnabled(false);
+        chapter.getSettings().setBlockNetworkLoads(true);
+        chapter.getSettings().setAllowFileAccess(false);
+        chapter.getSettings().setAllowContentAccess(false);
+        String html = "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
+                "<style>body{font:18px/1.8 sans-serif;color:#292929;background:#faf8f3;padding:12px}img,svg{max-width:100%;height:auto}</style>" +
+                book.bodies.get(index);
+        chapter.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+        view.addView(chapter, new LinearLayout.LayoutParams(-1, (int) (560 * activity.getResources().getDisplayMetrics().density)));
         if (index > 0) button("上一章", () -> showEpub(book, index - 1));
         if (index + 1 < book.bodies.size()) button("下一章", () -> showEpub(book, index + 1));
     }
