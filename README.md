@@ -24,8 +24,11 @@
   <a href="https://github.com/joeseesun/sip/releases/download/v0.4.5/Sip-macos-x86_64.dmg"><strong>macOS Intel ↓</strong></a>　·　
   <a href="https://sip.qiaomu.ai/download/#windows"><strong>Windows x64 ↓</strong></a>　·　
   <a href="https://sip.qiaomu.ai/download/#linux"><strong>Linux x64 预览版 ↓</strong></a>　·　
+  <a href="https://github.com/yuhang234/sip/raw/refs/heads/main/android/download/sip-android-reader-0.1.0-debug.apk"><strong>Android 阅读基础版 APK ↓</strong></a>　·　
   <a href="https://sip.qiaomu.ai/download/#homebrew"><strong>Homebrew</strong></a>
 </p>
+
+> Android APK 由此 fork 的 [构建工作流](https://github.com/yuhang234/sip/actions/workflows/build-android.yml)生成，采用测试签名；仅支持 RSS/Atom 阅读和 OPML 导入，桌面端的书籍、AI、音视频及同步功能尚未移植。安装要求 Android 8.0 或更新版本。SHA-256：`093c7c70c0b3540720344767129d4a0edf271eeed4c7f571abf4b086d8771419`。
 
 <p align="center">
   <img src="docs/images/hero-workspace.webp" width="100%" alt="Sip 三栏双语精读工作台：左侧多模态订阅，中间双语长文 The Organizational AI Gap，右侧 AI 对话内嵌可缩放思维导图 Artifact">
