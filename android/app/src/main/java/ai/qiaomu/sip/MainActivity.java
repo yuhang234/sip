@@ -18,6 +18,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.VideoView;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -33,17 +34,22 @@ public final class MainActivity extends Activity {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private SQLiteDatabase db;
     private LinearLayout content;
+    private VideoView activePlayer;
+    private BookReader activeReader;
     private String section = "阅读";
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        db = new SQLiteOpenHelper(this, "sip-mobile.db", null, 1) {
+        db = new SQLiteOpenHelper(this, "sip-mobile.db", null, 2) {
             @Override public void onCreate(SQLiteDatabase d) {
                 d.execSQL("CREATE TABLE feeds(url TEXT PRIMARY KEY, title TEXT NOT NULL)");
                 d.execSQL("CREATE TABLE entries(url TEXT PRIMARY KEY, feed TEXT, title TEXT, body TEXT, saved INTEGER DEFAULT 0, read INTEGER DEFAULT 0)");
                 d.execSQL("CREATE TABLE books(uri TEXT PRIMARY KEY, title TEXT NOT NULL)");
+                d.execSQL("CREATE TABLE vocabulary(word TEXT PRIMARY KEY, context TEXT, created INTEGER NOT NULL)");
             }
-            @Override public void onUpgrade(SQLiteDatabase d, int oldVersion, int newVersion) {}
+            @Override public void onUpgrade(SQLiteDatabase d, int oldVersion, int newVersion) {
+                if (oldVersion < 2) d.execSQL("CREATE TABLE vocabulary(word TEXT PRIMARY KEY, context TEXT, created INTEGER NOT NULL)");
+            }
         }.getWritableDatabase();
         show("阅读");
     }
@@ -59,6 +65,8 @@ public final class MainActivity extends Activity {
         content.addView(line, new LinearLayout.LayoutParams(-1, 1));
     }
     private void show(String name) {
+        if (activePlayer != null) { activePlayer.stopPlayback(); activePlayer = null; }
+        if (activeReader != null) { activeReader.close(); activeReader = null; }
         section = name;
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xfffaf8f3);
@@ -67,7 +75,7 @@ public final class MainActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL); scroll.addView(content);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout nav = new LinearLayout(this); nav.setGravity(Gravity.CENTER);
-        for (String tab : new String[]{"阅读", "书库", "收藏", "搜索", "设置"}) {
+        for (String tab : new String[]{"阅读", "书库", "音视频", "生词", "收藏", "搜索"}) {
             Button button = new Button(this); button.setText(tab); button.setTextSize(12);
             button.setOnClickListener(v -> show(tab)); nav.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
         }
@@ -75,6 +83,8 @@ public final class MainActivity extends Activity {
         switch (name) {
             case "阅读": renderFeeds(); break;
             case "书库": renderBooks(); break;
+            case "音视频": renderMedia(); break;
+            case "生词": renderVocabulary(); break;
             case "收藏": renderEntries("saved=1", new String[0]); break;
             case "搜索": search(); break;
             default: row("本机离线保存 · AGPL-3.0", "订阅、文章与书籍仅保存在此设备", () -> {});
@@ -181,6 +191,7 @@ public final class MainActivity extends Activity {
         content.removeAllViews();
         row("← 返回 " + section, "", () -> show(section));
         content.addView(text(title, 25)); content.addView(text(body, 17));
+        row("摘录生词", "选择英文词，保存到本机生词本", () -> promptWord(body));
         row(saved ? "★ 取消收藏" : "☆ 收藏", "", () -> {
             db.execSQL("UPDATE entries SET saved=? WHERE url=?", new Object[]{saved ? 0 : 1, url});
             article(url, title, body, !saved);
@@ -188,9 +199,9 @@ public final class MainActivity extends Activity {
         row("在浏览器打开原文", url, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))));
     }
     private void renderBooks() {
-        row("＋ 打开本地文本书籍", "通过系统文件选择器选择 TXT", () -> {
+        row("＋ 导入本地书籍", "TXT / EPUB / PDF；通过系统文件选择器", () -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            pick.setType("text/plain"); pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
             pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             startActivityForResult(pick, 42);
         });
@@ -205,6 +216,20 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == 43) { importOpml(data.getData()); return; }
+        if (request == 44) {
+            Uri media = data.getData();
+            getContentResolver().takePersistableUriPermission(media, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            show("音视频");
+            VideoView player = new VideoView(this);
+            activePlayer = player;
+            content.addView(player, 1, new LinearLayout.LayoutParams(-1, (int) (240 * getResources().getDisplayMetrics().density)));
+            player.setVideoURI(media);
+            android.widget.MediaController controls = new android.widget.MediaController(this);
+            controls.setAnchorView(player); player.setMediaController(controls);
+            player.setOnPreparedListener(mp -> { mp.setScreenOnWhilePlaying(true); player.start(); controls.show(4000); });
+            player.setOnErrorListener((mp, what, extra) -> { toast("无法播放此格式"); return true; });
+            return;
+        }
         if (request != 42) return;
         Uri uri = data.getData();
         getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -240,6 +265,24 @@ public final class MainActivity extends Activity {
         });
     }
     private void openBook(String location, String title) {
+        String lower = title.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".pdf")) {
+            try {
+                activeReader = new BookReader(this, content, () -> show("书库"));
+                activeReader.openPdf(Uri.parse(location));
+            }
+            catch (Exception error) { toast("PDF 无法打开：" + error.getMessage()); }
+            return;
+        }
+        if (lower.endsWith(".epub")) {
+            io.execute(() -> {
+                try {
+                    BookReader.Epub epub = BookReader.loadEpub(this, Uri.parse(location));
+                    runOnUiThread(() -> new BookReader(this, content, () -> show("书库")).showEpub(epub, 0));
+                } catch (Exception error) { runOnUiThread(() -> toast("EPUB 无法打开：" + error.getMessage())); }
+            });
+            return;
+        }
         io.execute(() -> {
             try (InputStream input = getContentResolver().openInputStream(Uri.parse(location))) {
                 byte[] bytes = new byte[2_000_000]; int used = 0, n;
@@ -251,6 +294,44 @@ public final class MainActivity extends Activity {
             } catch (Exception error) { runOnUiThread(() -> toast("无法打开书籍：" + error.getMessage())); }
         });
     }
+    private void renderMedia() {
+        row("＋ 打开本机音视频", "系统文件选择器支持设备中的音频与视频", () -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"audio/*", "video/*"});
+            startActivityForResult(pick, 44);
+        });
+        row("播放说明", "支持暂停与进度拖动；离开播放页会停止。字幕与播客订阅仍待接入", () -> {});
+    }
+    private void renderVocabulary() {
+        row("＋ 收藏英文生词", "输入单词和语境", () -> promptWord(""));
+        try (Cursor c = db.rawQuery("SELECT word,context FROM vocabulary ORDER BY created DESC", null)) {
+            while (c.moveToNext()) {
+                String word = c.getString(0), context = c.getString(1);
+                row(word, context, () -> new AlertDialog.Builder(this).setTitle(word)
+                        .setMessage(context).setPositiveButton("查词", (d, w) -> {
+                            Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
+                            intent.putExtra("query", "define " + word);
+                            try { startActivity(intent); } catch (Exception error) { toast("未安装搜索应用"); }
+                        }).setNeutralButton("删除", (d, w) -> {
+                            db.delete("vocabulary", "word=?", new String[]{word}); show("生词");
+                        }).setNegativeButton("关闭", null).show());
+            }
+        }
+    }
+    private void promptWord(String context) {
+        EditText input = new EditText(this); input.setHint("English word");
+        new AlertDialog.Builder(this).setTitle("保存生词").setView(input)
+                .setPositiveButton("保存", (d, w) -> {
+                    String word = input.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+                    if (!word.matches("[a-z][a-z'-]{0,49}")) { toast("请输入英文单词"); return; }
+                    android.content.ContentValues values = new android.content.ContentValues();
+                    values.put("word", word); values.put("context", context.substring(0, Math.min(context.length(), 240)));
+                    values.put("created", System.currentTimeMillis());
+                    db.insertWithOnConflict("vocabulary", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                    toast("已收藏：" + word);
+                }).setNegativeButton("取消", null).show();
+    }
     private void search() {
         EditText query = new EditText(this); query.setSingleLine(); query.setHint("搜索标题与正文"); content.addView(query);
         Button submit = new Button(this); submit.setText("搜索本机文章"); content.addView(submit);
@@ -261,5 +342,9 @@ public final class MainActivity extends Activity {
         });
     }
     private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
-    @Override protected void onDestroy() { io.shutdown(); db.close(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        if (activePlayer != null) activePlayer.stopPlayback();
+        if (activeReader != null) activeReader.close();
+        io.shutdown(); db.close(); super.onDestroy();
+    }
 }
