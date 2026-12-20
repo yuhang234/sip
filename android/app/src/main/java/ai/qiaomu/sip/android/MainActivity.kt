@@ -25,7 +25,7 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(20, 20, 20, 0); setBackgroundColor(Color.WHITE) }
         val header = TextView(this).apply { text = "Sip · 细品"; textSize = 26f; setTextColor(Color.rgb(180, 69, 8)) }
         root.addView(header)
-        val input = EditText(this).apply { hint = "https://… RSS / Atom"; inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI; singleLine = true }
+        val input = EditText(this).apply { hint = "https://… RSS / Atom"; inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI; setSingleLine(true) }
         root.addView(input)
         val actions = LinearLayout(this)
         val add = Button(this).apply { text = "添加订阅"; setOnClickListener {
