@@ -41,10 +41,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        db = new SQLiteOpenHelper(this, "sip-mobile.db", null, 4) {
+        db = new SQLiteOpenHelper(this, "sip-mobile.db", null, 5) {
             @Override public void onCreate(SQLiteDatabase d) {
-                d.execSQL("CREATE TABLE feeds(url TEXT PRIMARY KEY, title TEXT NOT NULL)");
-                d.execSQL("CREATE TABLE entries(url TEXT PRIMARY KEY, feed TEXT, title TEXT, body TEXT, saved INTEGER DEFAULT 0, read INTEGER DEFAULT 0)");
+                d.execSQL("CREATE TABLE feeds(url TEXT PRIMARY KEY, title TEXT NOT NULL, group_name TEXT DEFAULT '', site_url TEXT DEFAULT '')");
+                d.execSQL("CREATE TABLE entries(url TEXT PRIMARY KEY, feed TEXT, title TEXT, body TEXT, saved INTEGER DEFAULT 0, read INTEGER DEFAULT 0, article_id TEXT DEFAULT '', summary TEXT DEFAULT '', audio_url TEXT DEFAULT '', image TEXT DEFAULT '', published_ts INTEGER DEFAULT 0)");
                 d.execSQL("CREATE TABLE books(uri TEXT PRIMARY KEY, title TEXT NOT NULL)");
                 d.execSQL("CREATE TABLE vocabulary(word TEXT PRIMARY KEY, context TEXT, created INTEGER NOT NULL, due INTEGER DEFAULT 0, interval_days INTEGER DEFAULT 0)");
                 d.execSQL("CREATE TABLE media(url TEXT PRIMARY KEY, title TEXT, feed TEXT)");
@@ -55,6 +55,15 @@ public final class MainActivity extends Activity {
                 if (oldVersion < 4) {
                     d.execSQL("ALTER TABLE vocabulary ADD COLUMN due INTEGER DEFAULT 0");
                     d.execSQL("ALTER TABLE vocabulary ADD COLUMN interval_days INTEGER DEFAULT 0");
+                }
+                if (oldVersion < 5) {
+                    d.execSQL("ALTER TABLE feeds ADD COLUMN group_name TEXT DEFAULT ''");
+                    d.execSQL("ALTER TABLE feeds ADD COLUMN site_url TEXT DEFAULT ''");
+                    d.execSQL("ALTER TABLE entries ADD COLUMN article_id TEXT DEFAULT ''");
+                    d.execSQL("ALTER TABLE entries ADD COLUMN summary TEXT DEFAULT ''");
+                    d.execSQL("ALTER TABLE entries ADD COLUMN audio_url TEXT DEFAULT ''");
+                    d.execSQL("ALTER TABLE entries ADD COLUMN image TEXT DEFAULT ''");
+                    d.execSQL("ALTER TABLE entries ADD COLUMN published_ts INTEGER DEFAULT 0");
                 }
             }
         }.getWritableDatabase();
@@ -145,10 +154,11 @@ public final class MainActivity extends Activity {
                 while (c.moveToNext()) fetch(c.getString(0));
             }
         });
-        try (Cursor c = db.rawQuery("SELECT url,title FROM feeds ORDER BY title", null)) {
+        try (Cursor c = db.rawQuery("SELECT url,title,group_name FROM feeds ORDER BY group_name,title", null)) {
             while (c.moveToNext()) {
-                String url = c.getString(0), title = c.getString(1);
-                row(title, url, () -> renderFeed(url, title));
+                String url = c.getString(0), title = c.getString(1), groupName = c.getString(2);
+                String detail = (groupName == null || groupName.isEmpty()) ? url : groupName + " · " + url;
+                row(title, detail, () -> renderFeed(url, title));
             }
         }
         renderEntries("1=1", new String[0]);
@@ -162,6 +172,17 @@ public final class MainActivity extends Activity {
                     fetch(url);
                 }).setNegativeButton("取消", null).show();
     }
+    private static String readStreamUtf8(InputStream stream, int maxBytes) throws java.io.IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0, n;
+        while (total < maxBytes && (n = stream.read(buf, 0, Math.min(buf.length, maxBytes - total))) > 0) {
+            out.write(buf, 0, n);
+            total += n;
+        }
+        return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private void fetch(String address) {
         io.execute(() -> {
             try {
@@ -169,50 +190,84 @@ public final class MainActivity extends Activity {
                 conn.setConnectTimeout(10000); conn.setReadTimeout(15000);
                 conn.setRequestProperty("User-Agent", "SipAndroid/0.1");
                 try (InputStream stream = conn.getInputStream()) {
-                    DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-                    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-                    factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-                    factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-                    Document xml = factory.newDocumentBuilder().parse(stream);
-                    Element root = xml.getDocumentElement();
-                    Element channel = first(root, "channel");
-                    String title = channel == null ? value(root, "title") : value(channel, "title");
-                    if (title.isEmpty()) title = address;
-                    android.content.ContentValues feed = new android.content.ContentValues();
-                    feed.put("url", address); feed.put("title", title);
-                    db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_REPLACE);
-                    NodeList items = xml.getElementsByTagName(channel == null ? "entry" : "item");
-                    for (int i = 0; i < items.getLength(); i++) {
-                        Element item = (Element) items.item(i);
-                        Element linkNode = first(item, "link");
-                        String link = linkNode == null ? "" : linkNode.getAttribute("href");
-                        if (link.isEmpty()) link = value(item, "link");
-                        if (link.startsWith("https://")) {
+                    if (SipCoreBridge.isNativeLoaded()) {
+                        String rawXml = readStreamUtf8(stream, 8 * 1024 * 1024);
+                        SipCoreBridge.ParsedFeed parsed = SipCoreBridge.parseFeedXml(
+                                address, address, address, rawXml);
+                        android.content.ContentValues feed = new android.content.ContentValues();
+                        feed.put("url", address);
+                        feed.put("title", parsed.title.isEmpty() ? address : parsed.title);
+                        feed.put("site_url", parsed.siteUrl);
+                        db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_REPLACE);
+                        for (SipCoreBridge.ParsedArticle item : parsed.articles) {
+                            String key = item.link.startsWith("https://") ? item.link : item.id;
+                            if (key.isEmpty()) continue;
                             android.content.ContentValues entry = new android.content.ContentValues();
-                            entry.put("url", link); entry.put("feed", address);
-                            entry.put("title", value(item, "title"));
-                            String body = value(item, "description");
-                            if (body.isEmpty()) body = value(item, "summary");
-                            if (body.isEmpty()) body = value(item, "content");
-                            entry.put("body", Html.fromHtml(body, Html.FROM_HTML_MODE_COMPACT).toString());
+                            entry.put("url", key);
+                            entry.put("feed", address);
+                            entry.put("title", item.title);
+                            String htmlOrSummary = !item.contentHtml.isEmpty() ? item.contentHtml : item.summary;
+                            entry.put("body", Html.fromHtml(htmlOrSummary, Html.FROM_HTML_MODE_COMPACT).toString());
+                            entry.put("article_id", item.id);
+                            entry.put("summary", item.summary);
+                            entry.put("audio_url", item.audioUrl);
+                            entry.put("image", item.image);
+                            entry.put("published_ts", item.publishedTs);
                             db.insertWithOnConflict("entries", null, entry, SQLiteDatabase.CONFLICT_IGNORE);
-                        }
-                        Element enclosure = first(item, "enclosure");
-                        String mediaUrl = enclosure == null ? "" : enclosure.getAttribute("url");
-                        if (mediaUrl.isEmpty()) {
-                            NodeList links = item.getElementsByTagName("link");
-                            for (int j = 0; j < links.getLength(); j++) {
-                                Element candidate = (Element) links.item(j);
-                                if ("enclosure".equals(candidate.getAttribute("rel"))) {
-                                    mediaUrl = candidate.getAttribute("href"); break;
-                                }
+                            if (item.audioUrl.startsWith("https://")) {
+                                android.content.ContentValues media = new android.content.ContentValues();
+                                media.put("url", item.audioUrl);
+                                media.put("feed", address);
+                                media.put("title", item.title);
+                                db.insertWithOnConflict("media", null, media, SQLiteDatabase.CONFLICT_IGNORE);
                             }
                         }
-                        if (mediaUrl.startsWith("https://")) {
-                            android.content.ContentValues media = new android.content.ContentValues();
-                            media.put("url", mediaUrl); media.put("feed", address);
-                            media.put("title", value(item, "title"));
-                            db.insertWithOnConflict("media", null, media, SQLiteDatabase.CONFLICT_IGNORE);
+                    } else {
+                        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+                        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+                        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+                        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+                        Document xml = factory.newDocumentBuilder().parse(stream);
+                        Element root = xml.getDocumentElement();
+                        Element channel = first(root, "channel");
+                        String title = channel == null ? value(root, "title") : value(channel, "title");
+                        if (title.isEmpty()) title = address;
+                        android.content.ContentValues feed = new android.content.ContentValues();
+                        feed.put("url", address); feed.put("title", title);
+                        db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_REPLACE);
+                        NodeList items = xml.getElementsByTagName(channel == null ? "entry" : "item");
+                        for (int i = 0; i < items.getLength(); i++) {
+                            Element item = (Element) items.item(i);
+                            Element linkNode = first(item, "link");
+                            String link = linkNode == null ? "" : linkNode.getAttribute("href");
+                            if (link.isEmpty()) link = value(item, "link");
+                            if (link.startsWith("https://")) {
+                                android.content.ContentValues entry = new android.content.ContentValues();
+                                entry.put("url", link); entry.put("feed", address);
+                                entry.put("title", value(item, "title"));
+                                String body = value(item, "description");
+                                if (body.isEmpty()) body = value(item, "summary");
+                                if (body.isEmpty()) body = value(item, "content");
+                                entry.put("body", Html.fromHtml(body, Html.FROM_HTML_MODE_COMPACT).toString());
+                                db.insertWithOnConflict("entries", null, entry, SQLiteDatabase.CONFLICT_IGNORE);
+                            }
+                            Element enclosure = first(item, "enclosure");
+                            String mediaUrl = enclosure == null ? "" : enclosure.getAttribute("url");
+                            if (mediaUrl.isEmpty()) {
+                                NodeList links = item.getElementsByTagName("link");
+                                for (int j = 0; j < links.getLength(); j++) {
+                                    Element candidate = (Element) links.item(j);
+                                    if ("enclosure".equals(candidate.getAttribute("rel"))) {
+                                        mediaUrl = candidate.getAttribute("href"); break;
+                                    }
+                                }
+                            }
+                            if (mediaUrl.startsWith("https://")) {
+                                android.content.ContentValues media = new android.content.ContentValues();
+                                media.put("url", mediaUrl); media.put("feed", address);
+                                media.put("title", value(item, "title"));
+                                db.insertWithOnConflict("media", null, media, SQLiteDatabase.CONFLICT_IGNORE);
+                            }
                         }
                     }
                 } finally { conn.disconnect(); }
@@ -296,23 +351,37 @@ public final class MainActivity extends Activity {
     private void importOpml(Uri file) {
         io.execute(() -> {
             try (InputStream input = getContentResolver().openInputStream(file)) {
-                DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-                factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-                factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-                factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-                NodeList outlines = factory.newDocumentBuilder().parse(input).getElementsByTagName("outline");
                 int imported = 0;
-                for (int i = 0; i < outlines.getLength(); i++) {
-                    Element outline = (Element) outlines.item(i);
-                    String address = outline.getAttribute("xmlUrl");
-                    if (!address.startsWith("https://")) continue;
-                    android.content.ContentValues feed = new android.content.ContentValues();
-                    feed.put("url", address);
-                    String label = outline.getAttribute("title");
-                    if (label.isEmpty()) label = outline.getAttribute("text");
-                    feed.put("title", label.isEmpty() ? address : label);
-                    db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_IGNORE);
-                    imported++;
+                if (SipCoreBridge.isNativeLoaded()) {
+                    String rawXml = readStreamUtf8(input, 4 * 1024 * 1024);
+                    for (SipCoreBridge.OpmlEntry e : SipCoreBridge.parseOpml(rawXml)) {
+                        if (!e.url.startsWith("https://")) continue;
+                        android.content.ContentValues feed = new android.content.ContentValues();
+                        feed.put("url", e.url);
+                        feed.put("title", e.title.isEmpty() ? e.url : e.title);
+                        feed.put("group_name", e.groupName);
+                        feed.put("site_url", e.siteUrl);
+                        db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_IGNORE);
+                        imported++;
+                    }
+                } else {
+                    DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+                    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+                    factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+                    factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+                    NodeList outlines = factory.newDocumentBuilder().parse(input).getElementsByTagName("outline");
+                    for (int i = 0; i < outlines.getLength(); i++) {
+                        Element outline = (Element) outlines.item(i);
+                        String address = outline.getAttribute("xmlUrl");
+                        if (!address.startsWith("https://")) continue;
+                        android.content.ContentValues feed = new android.content.ContentValues();
+                        feed.put("url", address);
+                        String label = outline.getAttribute("title");
+                        if (label.isEmpty()) label = outline.getAttribute("text");
+                        feed.put("title", label.isEmpty() ? address : label);
+                        db.insertWithOnConflict("feeds", null, feed, SQLiteDatabase.CONFLICT_IGNORE);
+                        imported++;
+                    }
                 }
                 int total = imported;
                 runOnUiThread(() -> { toast("已导入 " + total + " 个 HTTPS 订阅；点更新全部获取文章"); show("阅读"); });
