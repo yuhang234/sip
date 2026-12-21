@@ -58,6 +58,41 @@ public final class MainActivity extends Activity {
             }
         }.getWritableDatabase();
         show("阅读");
+        receiveShare(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        receiveShare(intent);
+    }
+
+    private void receiveShare(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction()) ||
+                !"text/plain".equals(intent.getType())) return;
+        String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+        if (shared == null || shared.trim().isEmpty()) return;
+        shared = shared.trim();
+        if (shared.length() > 100_000) shared = shared.substring(0, 100_000);
+        java.util.regex.Matcher link = java.util.regex.Pattern.compile("https://[^\\s<>]+")
+                .matcher(shared);
+        String url = link.find() ? link.group().replaceAll("[.,;!?)]+$", "") : "";
+        String title = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        if (title == null || title.trim().isEmpty()) title = shared.split("\\R", 2)[0];
+        if (title.length() > 160) title = title.substring(0, 160);
+        String key = url.isEmpty() ? "clip:" + java.util.UUID.randomUUID() : url;
+        android.content.ContentValues entry = new android.content.ContentValues();
+        entry.put("url", key); entry.put("feed", "分享剪藏");
+        entry.put("title", title); entry.put("body", shared); entry.put("saved", 1);
+        long inserted = db.insertWithOnConflict("entries", null, entry, SQLiteDatabase.CONFLICT_IGNORE);
+        if (inserted == -1) {
+            android.content.ContentValues saved = new android.content.ContentValues();
+            saved.put("saved", 1);
+            db.update("entries", saved, "url=?", new String[]{key});
+        }
+        intent.removeExtra(Intent.EXTRA_TEXT);
+        show("收藏");
+        toast("已保存到本机收藏");
     }
 
     private TextView text(String value, int size) {
@@ -220,7 +255,8 @@ public final class MainActivity extends Activity {
             db.execSQL("UPDATE entries SET saved=? WHERE url=?", new Object[]{saved ? 0 : 1, url});
             article(url, title, body, !saved);
         });
-        row("在浏览器打开原文", url, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))));
+        if (url.startsWith("https://"))
+            row("在浏览器打开原文", url, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))));
     }
     private void renderBooks() {
         row("＋ 导入本地书籍", "TXT / EPUB / PDF；通过系统文件选择器", () -> {
