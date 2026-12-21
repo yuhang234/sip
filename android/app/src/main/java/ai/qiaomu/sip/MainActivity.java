@@ -108,6 +108,16 @@ public final class MainActivity extends Activity {
         String title = intent.getStringExtra(Intent.EXTRA_SUBJECT);
         if (title == null || title.trim().isEmpty()) title = shared.split("\\R", 2)[0];
         if (title.length() > 160) title = title.substring(0, 160);
+        if (SipCoreBridge.isStoreReady()) {
+            try {
+                SipCoreBridge.saveClip(url, title, shared, System.currentTimeMillis());
+                intent.removeExtra(Intent.EXTRA_TEXT);
+                show("收藏");
+                toast("已保存到共享收藏库");
+                return;
+            } catch (Exception ignored) {
+            }
+        }
         String key = url.isEmpty() ? "clip:" + java.util.UUID.randomUUID() : url;
         android.content.ContentValues entry = new android.content.ContentValues();
         entry.put("url", key); entry.put("feed", "分享剪藏");
@@ -155,7 +165,15 @@ public final class MainActivity extends Activity {
             case "书库": renderBooks(); break;
             case "音视频": renderMedia(); break;
             case "生词": renderVocabulary(); break;
-            case "收藏": renderEntries("saved=1", new String[0]); break;
+            case "收藏":
+                if (SipCoreBridge.isStoreReady()) {
+                    try {
+                        renderCoreArticles(SipCoreBridge.listArticles("", true, 200));
+                    } catch (Exception e) { toast("读取收藏失败：" + e.getMessage()); }
+                } else {
+                    renderEntries("saved=1", new String[0]);
+                }
+                break;
             case "搜索": search(); break;
             default: row("本机离线保存 · AGPL-3.0", "订阅、文章与书籍仅保存在此设备", () -> {});
         }
@@ -168,10 +186,29 @@ public final class MainActivity extends Activity {
             startActivityForResult(pick, 43);
         });
         row("↻ 更新全部", "拉取已订阅源的新文章", () -> {
+            if (SipCoreBridge.isStoreReady()) {
+                try {
+                    for (SipCoreBridge.FeedItem f : SipCoreBridge.listFeeds()) fetch(f.url);
+                    return;
+                } catch (Exception ignored) {}
+            }
             try (Cursor c = db.rawQuery("SELECT url FROM feeds", null)) {
                 while (c.moveToNext()) fetch(c.getString(0));
             }
         });
+        if (SipCoreBridge.isStoreReady()) {
+            try {
+                for (SipCoreBridge.FeedItem f : SipCoreBridge.listFeeds()) {
+                    String prefix = (f.groupName == null || f.groupName.isEmpty()) ? "" : f.groupName + " · ";
+                    String detail = prefix + "未读 " + f.unreadCount + " / 共 " + f.articleCount;
+                    row(f.title, detail, () -> renderCoreFeed(f));
+                }
+                renderCoreArticles(SipCoreBridge.listArticles("", false, 200));
+                return;
+            } catch (Exception error) {
+                toast("读取共享订阅失败：" + error.getMessage());
+            }
+        }
         try (Cursor c = db.rawQuery("SELECT url,title,group_name FROM feeds ORDER BY group_name,title", null)) {
             while (c.moveToNext()) {
                 String url = c.getString(0), title = c.getString(1), groupName = c.getString(2);
@@ -208,7 +245,20 @@ public final class MainActivity extends Activity {
                 conn.setConnectTimeout(10000); conn.setReadTimeout(15000);
                 conn.setRequestProperty("User-Agent", "SipAndroid/0.1");
                 try (InputStream stream = conn.getInputStream()) {
-                    if (SipCoreBridge.isNativeLoaded()) {
+                    if (SipCoreBridge.isStoreReady()) {
+                        String rawXml = readStreamUtf8(stream, 8 * 1024 * 1024);
+                        SipCoreBridge.SyncResult synced = SipCoreBridge.upsertFeedAndArticles(
+                                address, address, "", rawXml, System.currentTimeMillis());
+                        for (SipCoreBridge.ParsedArticle item : synced.audioItems) {
+                            if (item.audioUrl.startsWith("https://")) {
+                                android.content.ContentValues media = new android.content.ContentValues();
+                                media.put("url", item.audioUrl);
+                                media.put("feed", address);
+                                media.put("title", item.title);
+                                db.insertWithOnConflict("media", null, media, SQLiteDatabase.CONFLICT_IGNORE);
+                            }
+                        }
+                    } else if (SipCoreBridge.isNativeLoaded()) {
                         String rawXml = readStreamUtf8(stream, 8 * 1024 * 1024);
                         SipCoreBridge.ParsedFeed parsed = SipCoreBridge.parseFeedXml(
                                 address, address, address, rawXml);
@@ -301,6 +351,53 @@ public final class MainActivity extends Activity {
         Element child = first(parent, name);
         return child == null ? "" : child.getTextContent().trim();
     }
+    private void renderCoreFeed(SipCoreBridge.FeedItem feed) {
+        content.removeAllViews();
+        row("← " + feed.title, "返回全部订阅", () -> show("阅读"));
+        try {
+            renderCoreArticles(SipCoreBridge.listArticles(feed.id, false, 200));
+        } catch (Exception error) {
+            toast("读取文章失败：" + error.getMessage());
+        }
+        row("移除订阅", "已有文章保留在本机", () -> new AlertDialog.Builder(this)
+                .setMessage("移除 “" + feed.title + "”？")
+                .setPositiveButton("移除", (d, w) -> {
+                    try {
+                        SipCoreBridge.removeFeed(feed.id);
+                    } catch (Exception error) { toast("移除失败：" + error.getMessage()); }
+                    show("阅读");
+                }).setNegativeButton("取消", null).show());
+    }
+    private void renderCoreArticles(java.util.List<SipCoreBridge.ParsedArticle> items) {
+        for (SipCoreBridge.ParsedArticle item : items) {
+            String prefix = item.isRead ? "" : "● ";
+            String detail = (item.isBookmarked ? "★ 已收藏" : "")
+                    + (item.sourceName.isEmpty() ? "" : (item.isBookmarked ? " · " : "") + item.sourceName);
+            row(prefix + item.title, detail, () -> openCoreArticle(item));
+        }
+    }
+    private void openCoreArticle(SipCoreBridge.ParsedArticle item) {
+        try { SipCoreBridge.markRead(item.id, System.currentTimeMillis()); } catch (Exception ignored) {}
+        content.removeAllViews();
+        row("← 返回 " + section, "", () -> show(section));
+        content.addView(text(item.title, 25));
+        String htmlOrSummary = !item.contentHtml.isEmpty() ? item.contentHtml : item.summary;
+        String plain = Html.fromHtml(htmlOrSummary, Html.FROM_HTML_MODE_COMPACT).toString();
+        content.addView(text(plain, 17));
+        row("摘录生词", "选择英文词，保存到 FSRS-5 生词本", () -> promptWord(plain));
+        row(item.isBookmarked ? "★ 取消收藏" : "☆ 收藏", "", () -> {
+            try {
+                boolean next = !item.isBookmarked;
+                SipCoreBridge.setBookmark(item.id, next, System.currentTimeMillis());
+                openCoreArticle(new SipCoreBridge.ParsedArticle(
+                        item.id, item.sourceId, item.sourceName, item.title, item.summary,
+                        item.link, item.image, item.audioUrl, item.publishedTs,
+                        item.contentHtml, true, next));
+            } catch (Exception error) { toast("收藏失败：" + error.getMessage()); }
+        });
+        if (item.link.startsWith("https://"))
+            row("在浏览器打开原文", item.link, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(item.link))));
+    }
     private void renderFeed(String url, String title) {
         content.removeAllViews();
         row("← " + title, "返回全部订阅", () -> show("阅读"));
@@ -370,7 +467,10 @@ public final class MainActivity extends Activity {
         io.execute(() -> {
             try (InputStream input = getContentResolver().openInputStream(file)) {
                 int imported = 0;
-                if (SipCoreBridge.isNativeLoaded()) {
+                if (SipCoreBridge.isStoreReady()) {
+                    String rawXml = readStreamUtf8(input, 4 * 1024 * 1024);
+                    imported = SipCoreBridge.importOpmlToStore(rawXml, System.currentTimeMillis());
+                } else if (SipCoreBridge.isNativeLoaded()) {
                     String rawXml = readStreamUtf8(input, 4 * 1024 * 1024);
                     for (SipCoreBridge.OpmlEntry e : SipCoreBridge.parseOpml(rawXml)) {
                         if (!e.url.startsWith("https://")) continue;
@@ -580,11 +680,20 @@ public final class MainActivity extends Activity {
                 }).setNegativeButton("取消", null).show();
     }
     private void search() {
-        EditText query = new EditText(this); query.setSingleLine(); query.setHint("搜索标题与正文"); content.addView(query);
+        EditText query = new EditText(this); query.setSingleLine(); query.setHint("搜索标题与正文（支持 FTS5 中文短词）"); content.addView(query);
         Button submit = new Button(this); submit.setText("搜索本机文章"); content.addView(submit);
         submit.setOnClickListener(v -> {
             while (content.getChildCount() > 2) content.removeViewAt(2);
-            String pattern = "%" + query.getText().toString().replace("%", "\\%").replace("_", "\\_") + "%";
+            String q = query.getText().toString();
+            if (SipCoreBridge.isStoreReady()) {
+                try {
+                    renderCoreArticles(SipCoreBridge.searchArticles(q, 100));
+                } catch (Exception error) {
+                    toast("搜索失败：" + error.getMessage());
+                }
+                return;
+            }
+            String pattern = "%" + q.replace("%", "\\%").replace("_", "\\_") + "%";
             renderEntries("(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')", new String[]{pattern, pattern});
         });
     }
