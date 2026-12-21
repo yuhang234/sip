@@ -1,5 +1,5 @@
 /**
- * [INPUT]: depends on reqwest::Client, roxmltree, sha2, regex, rss_db::{PersonalFeed, QiaomuSource, RssArticle}
+ * [INPUT]: depends on reqwest::Client, roxmltree, sha2, regex, subcast_core::subscription_opml, rss_db::{PersonalFeed, QiaomuSource, RssArticle}
  * [OUTPUT]: 精选目录同步仅写源信息，未读数由路由在文章入库后查询。正文接口只更新内容版本。已读写入由 router 决定。exports Qiaomu RSS public API fetchers, RSS/Atom XML parser, and OPML 2.0 importer/exporter
  * [POS]: Network and feed parsing engine for all text/RSS channels in ext/sip-native
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -1105,63 +1105,7 @@ pub async fn refresh_all_personal_feeds(state: &SipState) -> Result<(usize, usiz
     Ok((ok, total_items, total_added))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpmlEntry {
-    pub title: String,
-    pub url: String,
-    pub group_name: String,
-    pub site_url: Option<String>,
-}
-
-pub fn parse_opml(xml: &str) -> Result<Vec<OpmlEntry>> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| anyhow!("OPML 解析失败：{e}"))?;
-    let mut out = Vec::new();
-    fn walk(node: roxmltree::Node, group_path: &[String], out: &mut Vec<OpmlEntry>) {
-        for child in node.children().filter(|c| c.is_element()) {
-            if child.tag_name().name().eq_ignore_ascii_case("outline") {
-                if let Some(url) = child
-                    .attribute("xmlUrl")
-                    .or_else(|| child.attribute("xmlurl"))
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("http"))
-                {
-                    let title = child
-                        .attribute("title")
-                        .or_else(|| child.attribute("text"))
-                        .unwrap_or(url)
-                        .trim()
-                        .to_string();
-                    let site_url = child
-                        .attribute("htmlUrl")
-                        .or_else(|| child.attribute("htmlurl"))
-                        .map(String::from);
-                    out.push(OpmlEntry {
-                        title,
-                        url: url.to_string(),
-                        group_name: group_path.join(" / "),
-                        site_url,
-                    });
-                } else {
-                    let label = child
-                        .attribute("title")
-                        .or_else(|| child.attribute("text"))
-                        .unwrap_or("")
-                        .trim();
-                    let mut next = group_path.to_vec();
-                    if !label.is_empty() {
-                        next.push(label.to_string());
-                    }
-                    walk(child, &next, out);
-                }
-            } else {
-                walk(child, group_path, out);
-            }
-        }
-    }
-    walk(doc.root_element(), &[], &mut out);
-    Ok(out)
-}
+pub use subcast_core::subscription_opml::{OpmlEntry, parse_opml};
 
 pub fn import_opml_into_db(state: &SipState, xml: &str) -> Result<usize> {
     let entries = parse_opml(xml)?;
