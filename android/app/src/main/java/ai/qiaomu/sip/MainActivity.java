@@ -67,8 +67,26 @@ public final class MainActivity extends Activity {
                 }
             }
         }.getWritableDatabase();
+        String coreDbPath = new java.io.File(getFilesDir(), "sip-core.db").getAbsolutePath();
+        if (SipCoreBridge.initStore(coreDbPath)) {
+            migrateLegacyVocabulary();
+        }
         show("阅读");
         receiveShare(getIntent());
+    }
+
+    private void migrateLegacyVocabulary() {
+        if (getPreferences(MODE_PRIVATE).getBoolean("vocab_migrated_v1", false)) return;
+        try (Cursor c = db.rawQuery("SELECT word,context,created FROM vocabulary", null)) {
+            while (c.moveToNext()) {
+                String word = c.getString(0);
+                String ctx = c.getString(1);
+                long created = c.getLong(2);
+                SipCoreBridge.upsertWord(word, ctx == null ? "" : ctx, "", created);
+            }
+            getPreferences(MODE_PRIVATE).edit().putBoolean("vocab_migrated_v1", true).apply();
+        } catch (Exception ignored) {
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -478,7 +496,36 @@ public final class MainActivity extends Activity {
         player.setOnErrorListener((mp, what, extra) -> { toast("无法播放此格式"); return true; });
     }
     private void renderVocabulary() {
-        row("＋ 收藏英文生词", "输入单词和语境", () -> promptWord(""));
+        row("＋ 收藏英文生词", "输入单词和语境（桌面同款 FSRS-5 记忆调度）", () -> promptWord(""));
+        if (SipCoreBridge.isStoreReady()) {
+            try {
+                long now = System.currentTimeMillis();
+                for (SipCoreBridge.VocabCard vc : SipCoreBridge.listWords()) {
+                    String dueText = (vc.state == 0) ? "新词" : (vc.dueMs <= now ? "待复习" : "稍后复习");
+                    String detail = dueText + " · " + vc.stateLabel() + " · 间隔 " + vc.scheduledDays + " 天\n" + vc.context;
+                    row(vc.word, detail, () -> new AlertDialog.Builder(this).setTitle(vc.word)
+                            .setMessage(vc.context + "\n状态：" + vc.stateLabel() + " · 已复习 " + vc.reps + " 次 · 间隔 " + vc.scheduledDays + " 天")
+                            .setItems(new String[]{"重来 (Again)", "困难 (Hard)", "良好 (Good)", "简单 (Easy)", "联网查词", "删除"}, (dialog, which) -> {
+                                try {
+                                    if (which <= 3) {
+                                        SipCoreBridge.reviewWord(vc.word, which + 1, System.currentTimeMillis());
+                                        show("生词");
+                                    } else if (which == 4) {
+                                        Intent intent = new Intent(Intent.ACTION_WEB_SEARCH);
+                                        intent.putExtra("query", "define " + vc.word);
+                                        try { startActivity(intent); } catch (Exception error) { toast("未安装搜索应用"); }
+                                    } else {
+                                        SipCoreBridge.deleteWord(vc.word);
+                                        show("生词");
+                                    }
+                                } catch (Exception error) { toast("操作失败：" + error.getMessage()); }
+                            }).show());
+                }
+                return;
+            } catch (Exception error) {
+                toast("读取共享生词库失败：" + error.getMessage());
+            }
+        }
         try (Cursor c = db.rawQuery("SELECT word,context,interval_days,due FROM vocabulary ORDER BY due ASC,created DESC", null)) {
             while (c.moveToNext()) {
                 String word = c.getString(0), context = c.getString(1);
@@ -512,9 +559,22 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("保存", (d, w) -> {
                     String word = input.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
                     if (!word.matches("[a-z][a-z'-]{0,49}")) { toast("请输入英文单词"); return; }
+                    String snippet = context.substring(0, Math.min(context.length(), 240));
+                    long now = System.currentTimeMillis();
+                    if (SipCoreBridge.isStoreReady()) {
+                        try {
+                            SipCoreBridge.upsertWord(word, snippet, "", now);
+                            toast("已收藏（FSRS-5）：" + word);
+                            if (section.equals("生词")) show("生词");
+                            return;
+                        } catch (Exception error) {
+                            toast("保存失败：" + error.getMessage());
+                            return;
+                        }
+                    }
                     android.content.ContentValues values = new android.content.ContentValues();
-                    values.put("word", word); values.put("context", context.substring(0, Math.min(context.length(), 240)));
-                    values.put("created", System.currentTimeMillis());
+                    values.put("word", word); values.put("context", snippet);
+                    values.put("created", now);
                     db.insertWithOnConflict("vocabulary", null, values, SQLiteDatabase.CONFLICT_REPLACE);
                     toast("已收藏：" + word);
                 }).setNegativeButton("取消", null).show();
