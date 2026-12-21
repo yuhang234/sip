@@ -298,7 +298,7 @@ public final class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         if (!section.equals("书库")) return;
                         activeReader = new BookReader(this, content, () -> show("书库"));
-                        activeReader.showEpub(epub, 0);
+                        activeReader.openEpub(epub, location);
                     });
                 } catch (Exception error) { runOnUiThread(() -> toast("EPUB 无法打开：" + error.getMessage())); }
             });

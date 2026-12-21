@@ -36,6 +36,7 @@ final class BookReader {
     private PdfRenderer pdf;
     private ParcelFileDescriptor descriptor;
     private String pdfKey;
+    private String epubKey;
     private WebView chapterView;
     BookReader(Activity activity, LinearLayout view, Runnable back) {
         this.activity = activity; this.view = view; this.back = back;
@@ -54,7 +55,8 @@ final class BookReader {
         descriptor = activity.getContentResolver().openFileDescriptor(uri, "r");
         if (descriptor == null) throw new IllegalArgumentException("文件不存在");
         pdf = new PdfRenderer(descriptor);
-        page(0);
+        int saved = activity.getPreferences(Activity.MODE_PRIVATE).getInt(pdfKey + "#position", 0);
+        page(Math.max(0, Math.min(saved, pdf.getPageCount() - 1)));
     }
     void close() {
         if (chapterView != null) { chapterView.destroy(); chapterView = null; }
@@ -62,6 +64,7 @@ final class BookReader {
         try { if (descriptor != null) descriptor.close(); } catch (Exception ignored) {}
     }
     private void page(int number) {
+        activity.getPreferences(Activity.MODE_PRIVATE).edit().putInt(pdfKey + "#position", number).apply();
         view.removeAllViews();
         button("← 书库", () -> { close(); back.run(); });
         caption("第 " + (number + 1) + " / " + pdf.getPageCount() + " 页");
@@ -174,7 +177,13 @@ final class BookReader {
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
         return factory.newDocumentBuilder().parse(new java.io.ByteArrayInputStream(bytes));
     }
-    void showEpub(Epub book, int index) {
+    void openEpub(Epub book, String key) {
+        epubKey = key;
+        int saved = activity.getPreferences(Activity.MODE_PRIVATE).getInt(key + "#position", 0);
+        showEpub(book, Math.max(0, Math.min(saved, book.bodies.size() - 1)));
+    }
+    private void showEpub(Epub book, int index) {
+        activity.getPreferences(Activity.MODE_PRIVATE).edit().putInt(epubKey + "#position", index).apply();
         if (chapterView != null) chapterView.destroy();
         view.removeAllViews(); button("← 书库", back);
         caption(book.names.get(index) + " / " + book.bodies.size());
