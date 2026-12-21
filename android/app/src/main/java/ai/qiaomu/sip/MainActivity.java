@@ -37,6 +37,7 @@ public final class MainActivity extends Activity {
     private VideoView activePlayer;
     private BookReader activeReader;
     private String section = "阅读";
+    private int bookRequest;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -106,6 +107,7 @@ public final class MainActivity extends Activity {
         content.addView(line, new LinearLayout.LayoutParams(-1, 1));
     }
     private void show(String name) {
+        bookRequest++;
         if (activePlayer != null) { activePlayer.stopPlayback(); activePlayer = null; }
         if (activeReader != null) { activeReader.close(); activeReader = null; }
         section = name;
@@ -340,15 +342,44 @@ public final class MainActivity extends Activity {
             });
             return;
         }
+        long position = getPreferences(MODE_PRIVATE).getLong(location + "#txt-position", 0);
+        openTextPage(location, title, position);
+    }
+    private void openTextPage(String location, String title, long offset) {
+        int request = ++bookRequest;
+        content.removeAllViews();
+        content.addView(text("正在载入书籍…", 17));
         io.execute(() -> {
-            try (InputStream input = getContentResolver().openInputStream(Uri.parse(location))) {
-                byte[] bytes = new byte[2_000_000]; int used = 0, n;
-                while (used < bytes.length && (n = input.read(bytes, used, bytes.length - used)) > 0) used += n;
-                String book = new String(bytes, 0, used, java.nio.charset.StandardCharsets.UTF_8);
-                runOnUiThread(() -> { content.removeAllViews(); row("← 书库", "", () -> show("书库"));
-                    content.addView(text(title, 24)); content.addView(text(book, 17));
-                    if (book.length() == bytes.length) content.addView(text("已到预览上限（2 MB）", 14)); });
-            } catch (Exception error) { runOnUiThread(() -> toast("无法打开书籍：" + error.getMessage())); }
+            try (InputStream input = getContentResolver().openInputStream(Uri.parse(location));
+                 java.io.Reader reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                         input, java.nio.charset.StandardCharsets.UTF_8))) {
+                long remaining = offset;
+                while (remaining > 0) {
+                    long skipped = reader.skip(remaining);
+                    if (skipped <= 0) throw new java.io.IOException("阅读位置超出文件末尾");
+                    remaining -= skipped;
+                }
+                char[] buffer = new char[4000]; int used = 0, count;
+                while (used < buffer.length && (count = reader.read(buffer, used, buffer.length - used)) > 0)
+                    used += count;
+                boolean hasNext = reader.read() != -1;
+                String page = new String(buffer, 0, used);
+                int pageLength = used;
+                runOnUiThread(() -> {
+                    if (request != bookRequest || !section.equals("书库")) return;
+                    getPreferences(MODE_PRIVATE).edit().putLong(location + "#txt-position", offset).apply();
+                    content.removeAllViews();
+                    row("← 书库", "", () -> show("书库"));
+                    content.addView(text(title, 24));
+                    content.addView(text(page.isEmpty() ? "（空文件）" : page, 17));
+                    if (offset > 0) row("上一页", "", () -> openTextPage(location, title, Math.max(0, offset - 4000)));
+                    if (hasNext) row("下一页", "", () -> openTextPage(location, title, offset + pageLength));
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (request == bookRequest) toast("无法打开书籍：" + error.getMessage());
+                });
+            }
         });
     }
     private void renderMedia() {
