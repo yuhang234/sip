@@ -170,6 +170,9 @@ public final class MainActivity extends Activity {
                     try {
                         renderCoreArticles(SipCoreBridge.listArticles("", true, 200));
                     } catch (Exception e) { toast("读取收藏失败：" + e.getMessage()); }
+                    // Older installs saved clips in sip-mobile.db. Keep them visible until
+                    // their full article state can be migrated into the shared store.
+                    renderEntries("saved=1", new String[0]);
                 } else {
                     renderEntries("saved=1", new String[0]);
                 }
@@ -204,11 +207,16 @@ public final class MainActivity extends Activity {
                     row(f.title, detail, () -> renderCoreFeed(f));
                 }
                 renderCoreArticles(SipCoreBridge.listArticles("", false, 200));
+                renderLegacyFeeds();
                 return;
             } catch (Exception error) {
                 toast("读取共享订阅失败：" + error.getMessage());
             }
         }
+        renderLegacyFeeds();
+        renderEntries("1=1", new String[0]);
+    }
+    private void renderLegacyFeeds() {
         try (Cursor c = db.rawQuery("SELECT url,title,group_name FROM feeds ORDER BY group_name,title", null)) {
             while (c.moveToNext()) {
                 String url = c.getString(0), title = c.getString(1), groupName = c.getString(2);
@@ -216,7 +224,6 @@ public final class MainActivity extends Activity {
                 row(title, detail, () -> renderFeed(url, title));
             }
         }
-        renderEntries("1=1", new String[0]);
     }
     private void promptFeed() {
         EditText input = new EditText(this); input.setHint("https://example.org/feed.xml");
@@ -691,7 +698,6 @@ public final class MainActivity extends Activity {
                 } catch (Exception error) {
                     toast("搜索失败：" + error.getMessage());
                 }
-                return;
             }
             String pattern = "%" + q.replace("%", "\\%").replace("_", "\\_") + "%";
             renderEntries("(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')", new String[]{pattern, pattern});

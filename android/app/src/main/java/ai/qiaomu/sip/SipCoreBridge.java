@@ -176,6 +176,7 @@ public final class SipCoreBridge {
             storeReady = envelope.optBoolean("ok", false);
             return storeReady;
         } catch (Exception ignored) {
+            storeReady = false;
             return false;
         }
     }
