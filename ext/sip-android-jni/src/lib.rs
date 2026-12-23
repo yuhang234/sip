@@ -55,6 +55,22 @@ struct LegacyImport {
     articles: Vec<RssArticle>,
 }
 
+fn import_legacy(store: &mut SipStore, batch: &LegacyImport, now_ms: i64) -> anyhow::Result<usize> {
+    for feed in &batch.feeds {
+        store.upsert_feed(feed)?;
+    }
+    store.upsert_articles(&batch.articles, now_ms)?;
+    for article in &batch.articles {
+        if article.is_read {
+            store.mark_read(&article.id, now_ms)?;
+        }
+        if article.is_bookmarked {
+            store.set_bookmark(&article.id, true, now_ms)?;
+        }
+    }
+    Ok(batch.articles.len())
+}
+
 /// Idempotent import: a failed batch can be retried without losing read or saved state.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_importLegacyJson(
@@ -65,23 +81,38 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_importLegacyJson(
 ) -> jstring {
     let res = get_string(&mut env, &payload).and_then(|raw| {
         let batch: LegacyImport = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        with_store(|s| {
-            for feed in &batch.feeds {
-                s.upsert_feed(feed)?;
-            }
-            s.upsert_articles(&batch.articles, now_ms)?;
-            for article in &batch.articles {
-                if article.is_read {
-                    s.mark_read(&article.id, now_ms)?;
-                }
-                if article.is_bookmarked {
-                    s.set_bookmark(&article.id, true, now_ms)?;
-                }
-            }
-            Ok(batch.articles.len())
-        })
+        with_store(|s| import_legacy(s, &batch, now_ms))
     });
     to_jstring(&mut env, res)
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn retries_preserve_read_and_bookmark_state_without_duplicates() {
+        let mut store = SipStore::open_in_memory().unwrap();
+        let feed = PersonalFeed {
+            id: "feed:test".into(), title: "旧订阅".into(), url: "https://example.org/rss".into(),
+            ..Default::default()
+        };
+        let article = RssArticle {
+            id: "legacy:article".into(), source_id: feed.id.clone(), source_name: feed.title.clone(),
+            origin: "personal".into(), title: "旧文章".into(), link: "https://example.org/1".into(),
+            is_read: true, is_bookmarked: true, ..Default::default()
+        };
+        let batch = LegacyImport { feeds: vec![feed], articles: vec![article] };
+        assert_eq!(import_legacy(&mut store, &batch, 1000).unwrap(), 1);
+        assert_eq!(import_legacy(&mut store, &batch, 2000).unwrap(), 1);
+        let feeds = store.list_feeds().unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].article_count, 1);
+        assert_eq!(feeds[0].unread_count, 0);
+        let saved = store.list_articles(None, true, 10).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].is_read);
+    }
 }
 
 fn to_jstring<T: Serialize>(env: &mut JNIEnv, result: Result<T, String>) -> jstring {
