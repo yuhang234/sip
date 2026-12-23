@@ -2,7 +2,7 @@
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sip_core::{parse_feed_xml, parse_opml, sha256_short, PersonalFeed, RssArticle, SipStore};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -46,6 +46,42 @@ struct SyncFeedResult {
     title: String,
     added: usize,
     audio_items: Vec<RssArticle>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyImport {
+    feeds: Vec<PersonalFeed>,
+    articles: Vec<RssArticle>,
+}
+
+/// Idempotent import: a failed batch can be retried without losing read or saved state.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_importLegacyJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    payload: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = get_string(&mut env, &payload).and_then(|raw| {
+        let batch: LegacyImport = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        with_store(|s| {
+            for feed in &batch.feeds {
+                s.upsert_feed(feed)?;
+            }
+            s.upsert_articles(&batch.articles, now_ms)?;
+            for article in &batch.articles {
+                if article.is_read {
+                    s.mark_read(&article.id, now_ms)?;
+                }
+                if article.is_bookmarked {
+                    s.set_bookmark(&article.id, true, now_ms)?;
+                }
+            }
+            Ok(batch.articles.len())
+        })
+    });
+    to_jstring(&mut env, res)
 }
 
 fn to_jstring<T: Serialize>(env: &mut JNIEnv, result: Result<T, String>) -> jstring {

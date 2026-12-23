@@ -28,6 +28,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /** Small native phone client. The feature inventory records the desktop parity still pending. */
 public final class MainActivity extends Activity {
@@ -70,6 +72,10 @@ public final class MainActivity extends Activity {
         String coreDbPath = new java.io.File(getFilesDir(), "sip-core.db").getAbsolutePath();
         if (SipCoreBridge.initStore(coreDbPath)) {
             migrateLegacyVocabulary();
+            io.execute(() -> {
+                migrateLegacyContent();
+                runOnUiThread(() -> { if (section.equals("阅读") || section.equals("收藏")) show(section); });
+            });
         }
         show("阅读");
         receiveShare(getIntent());
@@ -87,6 +93,59 @@ public final class MainActivity extends Activity {
             getPreferences(MODE_PRIVATE).edit().putBoolean("vocab_migrated_v1", true).apply();
         } catch (Exception ignored) {
         }
+    }
+
+    private void migrateLegacyContent() {
+        if (getPreferences(MODE_PRIVATE).getBoolean("content_migrated_v1", false)) return;
+        try {
+            JSONArray feeds = new JSONArray();
+            try (Cursor c = db.rawQuery("SELECT url,title,group_name,site_url FROM feeds", null)) {
+                while (c.moveToNext()) {
+                    String url = c.getString(0);
+                    JSONObject feed = new JSONObject();
+                    feed.put("id", "feed:" + sha256Short(url.trim().toLowerCase(java.util.Locale.ROOT)));
+                    feed.put("url", url); feed.put("title", c.getString(1));
+                    feed.put("groupName", c.getString(2) == null ? "" : c.getString(2));
+                    feed.put("siteUrl", c.getString(3));
+                    feeds.put(feed);
+                }
+            }
+            JSONArray articles = new JSONArray();
+            try (Cursor c = db.rawQuery("SELECT url,feed,title,body,saved,read,article_id,summary,audio_url,image,published_ts FROM entries", null)) {
+                while (c.moveToNext()) {
+                    String url = c.getString(0), source = c.getString(1);
+                    boolean clip = source == null || source.equals("分享剪藏");
+                    JSONObject article = new JSONObject();
+                    String id = c.getString(6);
+                    if (id == null || id.isEmpty()) id = "legacy:" + sha256Short(url);
+                    article.put("id", id);
+                    article.put("sourceId", clip ? "legacy:clips" : "feed:" + sha256Short(source.trim().toLowerCase(java.util.Locale.ROOT)));
+                    article.put("sourceName", clip ? "分享剪藏" : source);
+                    article.put("origin", "personal"); article.put("title", c.getString(2));
+                    article.put("summary", c.getString(7) == null ? "" : c.getString(7));
+                    article.put("link", url); article.put("contentHtml", c.getString(3));
+                    article.put("audioUrl", c.getString(8)); article.put("image", c.getString(9));
+                    article.put("publishedTs", c.getLong(10));
+                    article.put("isRead", c.getInt(5) != 0);
+                    article.put("isBookmarked", c.getInt(4) != 0);
+                    articles.put(article);
+                }
+            }
+            JSONObject payload = new JSONObject();
+            payload.put("feeds", feeds); payload.put("articles", articles);
+            SipCoreBridge.importLegacy(payload.toString(), System.currentTimeMillis());
+            getPreferences(MODE_PRIVATE).edit().putBoolean("content_migrated_v1", true).apply();
+        } catch (Exception error) {
+            android.util.Log.w("Sip", "旧数据迁移待重试", error);
+        }
+    }
+
+    private static String sha256Short(String value) throws Exception {
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder();
+        for (int i = 0; i < 8; i++) hex.append(String.format(java.util.Locale.ROOT, "%02x", digest[i] & 0xff));
+        return hex.toString();
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -170,9 +229,8 @@ public final class MainActivity extends Activity {
                     try {
                         renderCoreArticles(SipCoreBridge.listArticles("", true, 200));
                     } catch (Exception e) { toast("读取收藏失败：" + e.getMessage()); }
-                    // Older installs saved clips in sip-mobile.db. Keep them visible until
-                    // their full article state can be migrated into the shared store.
-                    renderEntries("saved=1", new String[0]);
+                    if (!getPreferences(MODE_PRIVATE).getBoolean("content_migrated_v1", false))
+                        renderEntries("saved=1", new String[0]);
                 } else {
                     renderEntries("saved=1", new String[0]);
                 }
@@ -207,7 +265,8 @@ public final class MainActivity extends Activity {
                     row(f.title, detail, () -> renderCoreFeed(f));
                 }
                 renderCoreArticles(SipCoreBridge.listArticles("", false, 200));
-                renderLegacyFeeds();
+                if (!getPreferences(MODE_PRIVATE).getBoolean("content_migrated_v1", false))
+                    renderLegacyFeeds();
                 return;
             } catch (Exception error) {
                 toast("读取共享订阅失败：" + error.getMessage());
@@ -699,8 +758,10 @@ public final class MainActivity extends Activity {
                     toast("搜索失败：" + error.getMessage());
                 }
             }
-            String pattern = "%" + q.replace("%", "\\%").replace("_", "\\_") + "%";
-            renderEntries("(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')", new String[]{pattern, pattern});
+            if (!SipCoreBridge.isStoreReady() || !getPreferences(MODE_PRIVATE).getBoolean("content_migrated_v1", false)) {
+                String pattern = "%" + q.replace("%", "\\%").replace("_", "\\_") + "%";
+                renderEntries("(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')", new String[]{pattern, pattern});
+            }
         });
     }
     private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }

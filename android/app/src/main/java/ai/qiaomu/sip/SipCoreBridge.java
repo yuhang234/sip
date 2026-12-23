@@ -168,6 +168,14 @@ public final class SipCoreBridge {
     private static native String reviewWordJson(String word, int grade, long nowMs);
     private static native String listWordsJson();
     private static native String deleteWordJson(String word);
+    private static native String importLegacyJson(String payload, long nowMs);
+
+    public static int importLegacy(String payload, long nowMs) throws Exception {
+        JSONObject envelope = new JSONObject(importLegacyJson(payload, nowMs));
+        if (!envelope.optBoolean("ok", false))
+            throw new IllegalArgumentException(envelope.optString("error", "旧数据迁移失败"));
+        return envelope.optInt("data", 0);
+    }
 
     public static boolean initStore(String dbPath) {
         if (!NATIVE_LOADED) return false;
