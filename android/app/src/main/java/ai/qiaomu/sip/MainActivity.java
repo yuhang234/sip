@@ -250,6 +250,13 @@ public final class MainActivity extends Activity {
             pick.setType("*/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(pick, 43);
         });
+        row("导出 OPML 订阅列表", "保存为桌面端可导入的订阅文件", () -> {
+            Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            save.addCategory(Intent.CATEGORY_OPENABLE);
+            save.setType("text/xml");
+            save.putExtra(Intent.EXTRA_TITLE, "sip-subscriptions.opml");
+            startActivityForResult(save, 45);
+        });
         row("↻ 更新全部", "拉取已订阅源的新文章", () -> {
             if (SipCoreBridge.isStoreReady()) {
                 try {
@@ -521,6 +528,7 @@ public final class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == 43) { importOpml(data.getData()); return; }
+        if (request == 45) { exportOpml(data.getData()); return; }
         if (request == 44) {
             Uri media = data.getData();
             getContentResolver().takePersistableUriPermission(media, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -578,6 +586,58 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> { toast("已导入 " + total + " 个 HTTPS 订阅；点更新全部获取文章"); show("阅读"); });
             } catch (Exception error) { runOnUiThread(() -> toast("OPML 导入失败：" + error.getMessage())); }
         });
+    }
+    private void exportOpml(Uri file) {
+        io.execute(() -> {
+            try {
+                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+                org.xmlpull.v1.XmlSerializer xml = android.util.Xml.newSerializer();
+                xml.setOutput(buffer, "UTF-8");
+                xml.startDocument("UTF-8", true);
+                xml.startTag(null, "opml"); xml.attribute(null, "version", "2.0");
+                xml.startTag(null, "head"); xml.startTag(null, "title");
+                xml.text("Sip 订阅"); xml.endTag(null, "title"); xml.endTag(null, "head");
+                xml.startTag(null, "body");
+                java.util.HashSet<String> exported = new java.util.HashSet<>();
+                if (SipCoreBridge.isStoreReady()) {
+                    for (SipCoreBridge.FeedItem feed : SipCoreBridge.listFeeds()) {
+                        writeOpmlFeed(xml, feed.title, feed.url, feed.groupName, feed.siteUrl);
+                        exported.add(feed.url);
+                    }
+                }
+                try (Cursor c = db.rawQuery("SELECT url,title,group_name,site_url FROM feeds ORDER BY group_name,title", null)) {
+                    while (c.moveToNext()) {
+                        if (exported.add(c.getString(0)))
+                            writeOpmlFeed(xml, c.getString(1), c.getString(0), c.getString(2), c.getString(3));
+                    }
+                }
+                xml.endTag(null, "body"); xml.endTag(null, "opml"); xml.endDocument();
+                try (java.io.OutputStream output = getContentResolver().openOutputStream(file, "w")) {
+                    if (output == null) throw new java.io.IOException("无法写入选定文件");
+                    output.write(buffer.toByteArray());
+                }
+                int count = exported.size();
+                runOnUiThread(() -> toast("已导出 " + count + " 个订阅"));
+            } catch (Exception error) {
+                runOnUiThread(() -> toast("导出 OPML 失败：" + error.getMessage()));
+            }
+        });
+    }
+    private static void writeOpmlFeed(org.xmlpull.v1.XmlSerializer xml, String title, String url,
+                                      String group, String siteUrl) throws java.io.IOException {
+        if (group != null && !group.isEmpty()) {
+            xml.startTag(null, "outline");
+            xml.attribute(null, "text", group);
+            xml.attribute(null, "title", group);
+        }
+        xml.startTag(null, "outline");
+        xml.attribute(null, "type", "rss");
+        xml.attribute(null, "text", title == null ? url : title);
+        xml.attribute(null, "title", title == null ? url : title);
+        xml.attribute(null, "xmlUrl", url);
+        if (siteUrl != null && !siteUrl.isEmpty()) xml.attribute(null, "htmlUrl", siteUrl);
+        xml.endTag(null, "outline");
+        if (group != null && !group.isEmpty()) xml.endTag(null, "outline");
     }
     private void openBook(String location, String title) {
         detailOpen = true;
