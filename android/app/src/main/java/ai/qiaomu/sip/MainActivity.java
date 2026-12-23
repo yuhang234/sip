@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     private VideoView activePlayer;
     private BookReader activeReader;
     private String section = "阅读";
+    private boolean detailOpen;
     private int bookRequest;
 
     @Override public void onCreate(Bundle state) {
@@ -74,7 +75,9 @@ public final class MainActivity extends Activity {
             migrateLegacyVocabulary();
             io.execute(() -> {
                 migrateLegacyContent();
-                runOnUiThread(() -> { if (section.equals("阅读") || section.equals("收藏")) show(section); });
+                runOnUiThread(() -> {
+                    if (!detailOpen && (section.equals("阅读") || section.equals("收藏"))) show(section);
+                });
             });
         }
         show("阅读");
@@ -204,6 +207,7 @@ public final class MainActivity extends Activity {
     }
     private void show(String name) {
         bookRequest++;
+        detailOpen = false;
         if (activePlayer != null) { activePlayer.stopPlayback(); activePlayer = null; }
         if (activeReader != null) { activeReader.close(); activeReader = null; }
         section = name;
@@ -443,6 +447,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void openCoreArticle(SipCoreBridge.ParsedArticle item) {
+        detailOpen = true;
         try { SipCoreBridge.markRead(item.id, System.currentTimeMillis()); } catch (Exception ignored) {}
         content.removeAllViews();
         row("← 返回 " + section, "", () -> show(section));
@@ -465,6 +470,7 @@ public final class MainActivity extends Activity {
             row("在浏览器打开原文", item.link, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(item.link))));
     }
     private void renderFeed(String url, String title) {
+        detailOpen = true;
         content.removeAllViews();
         row("← " + title, "返回全部订阅", () -> show("阅读"));
         renderEntries("feed=?", new String[]{url});
@@ -484,6 +490,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void article(String url, String title, String body, boolean saved) {
+        detailOpen = true;
         db.execSQL("UPDATE entries SET read=1 WHERE url=?", new Object[]{url});
         content.removeAllViews();
         row("← 返回 " + section, "", () -> show(section));
@@ -573,6 +580,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void openBook(String location, String title) {
+        detailOpen = true;
         String lower = title.toLowerCase(java.util.Locale.ROOT);
         if (lower.endsWith(".pdf")) {
             try {
@@ -599,6 +607,7 @@ public final class MainActivity extends Activity {
         openTextPage(location, title, position);
     }
     private void openTextPage(String location, String title, long offset) {
+        detailOpen = true;
         int request = ++bookRequest;
         content.removeAllViews();
         content.addView(text("正在载入书籍…", 17));
@@ -652,6 +661,7 @@ public final class MainActivity extends Activity {
         row("播放说明", "支持 RSS 播客节目及本地音视频；离开播放页会停止。字幕与后台播放仍待接入", () -> {});
     }
     private void playMedia(Uri uri) {
+        detailOpen = true;
         if (activePlayer != null) activePlayer.stopPlayback();
         VideoView player = new VideoView(this); activePlayer = player;
         content.addView(player, 0, new LinearLayout.LayoutParams(-1, (int) (240 * getResources().getDisplayMetrics().density)));
@@ -765,6 +775,11 @@ public final class MainActivity extends Activity {
         });
     }
     private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_SHORT).show(); }
+    @Override public void onBackPressed() {
+        if (detailOpen) { show(section); return; }
+        if (!section.equals("阅读")) { show("阅读"); return; }
+        super.onBackPressed();
+    }
     @Override protected void onDestroy() {
         if (activePlayer != null) activePlayer.stopPlayback();
         if (activeReader != null) activeReader.close();
