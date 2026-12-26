@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 nsh-core = "0.10.1"
+sip-core = { path = "../sip-core" }
 subcast-core = { path = "../subcast-core" }
 anyhow = "1"
 libloading = "0.8.9"

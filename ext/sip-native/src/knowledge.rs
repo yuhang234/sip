@@ -300,27 +300,8 @@ pub fn get_vocab_book(state: &SipState) -> Result<Value> {
     }))
 }
 
-const DICT_SQLITE_GZ: &[u8] = include_bytes!("../assets/dict/en.sqlite.gz");
-const DICT_SQLITE_NAME: &str = "sip-english-dict-v1.sqlite";
-
 fn open_sqlite_dict_at(data_dir: &Path) -> Option<Mutex<Connection>> {
-    let path = data_dir.join(DICT_SQLITE_NAME);
-    if !path.is_file() || path.metadata().is_ok_and(|m| m.len() < 100_000) {
-        let mut dec = GzDecoder::new(DICT_SQLITE_GZ);
-        let mut raw = Vec::with_capacity(4_100_000);
-        dec.read_to_end(&mut raw).ok()?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &raw).ok()?;
-        std::fs::rename(&tmp, &path).ok()?;
-    }
-    let conn = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.pragma_update(None, "mmap_size", 16_777_216_i64);
-    let _ = conn.pragma_update(None, "query_only", "ON");
-    Some(Mutex::new(conn))
+    sip_core::open_offline_dict(data_dir).ok().map(Mutex::new)
 }
 
 pub(crate) fn sqlite_dict(data_dir: &Path) -> Option<&'static Mutex<Connection>> {
@@ -332,49 +313,16 @@ pub(crate) fn sqlite_dict(data_dir: &Path) -> Option<&'static Mutex<Connection>>
     Some(SQLITE_DICT.get_or_init(|| conn))
 }
 
-fn normalize_lookup_token(token: &str) -> String {
-    let mut w = token
-        .to_lowercase()
-        .replace(['’', '‘'], "'")
-        .trim_matches('\'')
-        .to_string();
-    if let Some(base) = w.strip_suffix("'s") {
-        w = base.to_string();
-    }
-    w
-}
-
 pub(crate) fn lookup_sqlite_conn(conn: &Connection, token: &str) -> Option<vocab::DictEntry> {
-    let w = normalize_lookup_token(token);
-    if w.is_empty() {
-        return None;
-    }
-    let query_word = |lemma: &str| -> Option<vocab::DictEntry> {
-        let mut stmt = conn
-            .prepare_cached("SELECT ipa, m, t, r FROM words WHERE w = ?1 LIMIT 1")
-            .ok()?;
-        stmt.query_row(params![lemma], |row| {
-            let tags: u32 = row.get(2)?;
-            Ok(vocab::DictEntry {
-                lemma: lemma.to_string(),
-                ipa: row.get(0)?,
-                meaning: row.get(1)?,
-                tags,
-                tag_label: vocab::tag_label(tags).to_string(),
-                rank: row.get(3)?,
-            })
-        })
-        .ok()
-    };
-    if let Some(entry) = query_word(&w) {
-        return Some(entry);
-    }
-    let base: String = conn
-        .prepare_cached("SELECT w FROM forms WHERE f = ?1 LIMIT 1")
-        .ok()?
-        .query_row(params![w], |row| row.get(0))
-        .ok()?;
-    query_word(&base)
+    let hit = sip_core::lookup_dict_conn(conn, token)?;
+    Some(vocab::DictEntry {
+        lemma: hit.lemma,
+        ipa: hit.ipa,
+        meaning: hit.meaning,
+        tags: hit.tags,
+        tag_label: hit.tag_label,
+        rank: hit.rank,
+    })
 }
 
 pub(crate) fn lookup_local_dict(state: &SipState, token: &str) -> Option<vocab::DictEntry> {

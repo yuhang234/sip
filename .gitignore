@@ -23,4 +23,7 @@ keys.local.json
 /ext/sip-native/assets/hackerbooks.tmp
 mcp-server.json
 *.log
+android/.gradle/
+android/local.properties
+android/app/build/
 *.mobileprovision
