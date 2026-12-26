@@ -143,3 +143,163 @@ pub struct RssArticle {
     #[serde(default)]
     pub social_meta_json: Option<String>,
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BookItem {
+    pub id: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub format: String,
+    pub file_size: i64,
+    pub file_hash: String,
+    pub title: String,
+    pub author: String,
+    pub language: String,
+    pub cover_path: Option<String>,
+    /// "unread" | "reading" | "finished"
+    pub status: String,
+    pub progress_fraction: f64,
+    pub last_cfi: String,
+    pub last_page: i64,
+    pub total_pages: i64,
+    pub current_chapter: String,
+    pub reading_seconds: i64,
+    pub is_starter: bool,
+    pub starter_id: Option<String>,
+    pub linked_only: bool,
+    pub source_tag: String,
+    pub added_at: i64,
+    pub last_read_at: i64,
+    #[serde(default)]
+    pub highlight_count: i64,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub isbn: String,
+    #[serde(default)]
+    pub rating: f64,
+    #[serde(default)]
+    pub audio_path: String,
+    #[serde(default)]
+    pub sync_status: String,
+    #[serde(default)]
+    pub remote_path: String,
+    #[serde(default)]
+    pub meta_updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BookBookmark {
+    pub id: String,
+    pub book_id: String,
+    pub label: String,
+    pub cfi: String,
+    pub page: i64,
+    pub fraction: f64,
+    pub chapter: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HighlightItem {
+    pub id: String,
+    /// "article" | "media" | "book" | "obsidian" | "web_clip" | "weread"
+    pub source_kind: String,
+    pub source_id: String,
+    pub source_title: String,
+    pub source_author: String,
+    pub source_url: String,
+    pub quote_orig: String,
+    pub quote_zh: String,
+    pub note: String,
+    pub time_label: String,
+    pub timestamp_sec: Option<f64>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub anchor_json: String,
+    #[serde(default)]
+    pub position_order: f64,
+    #[serde(default)]
+    pub external_id: String,
+}
+
+pub fn supported_book_format(ext: &str) -> Option<&'static str> {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "epub" => Some("epub"),
+        "pdf" => Some("pdf"),
+        "mobi" => Some("mobi"),
+        "azw" => Some("azw"),
+        "azw3" => Some("azw3"),
+        "fb2" => Some("fb2"),
+        "fbz" => Some("fbz"),
+        "cbz" => Some("cbz"),
+        "md" | "markdown" => Some("md"),
+        "txt" => Some("txt"),
+        "html" | "htm" => Some("html"),
+        _ => None,
+    }
+}
+
+pub fn normalize_highlight_color(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rose" | "red" | "pink" | "coral" | "crimson" | "柔红" | "柔粉" | "红色" | "红" => "rose",
+        "violet" | "purple" | "lavender" | "plum" | "淡紫" | "紫色" | "紫" => "violet",
+        "sky" | "blue" | "cyan" | "indigo" | "晴蓝" | "蓝色" | "蓝" => "sky",
+        "emerald" | "green" | "olive" | "sage" | "mint" | "浅翠" | "绿色" | "绿" => "emerald",
+        _ => "amber",
+    }
+}
+
+fn parse_note_color_prefix(s: &str) -> Option<(&'static str, &str)> {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let end = trimmed.find(']')?;
+    let inner = trimmed[1..end].trim();
+    let rest = trimmed[end + 1..].trim_start();
+    if let Some(code) = inner.strip_prefix("color:") {
+        return Some((normalize_highlight_color(code), rest));
+    }
+    match inner {
+        "暖黄" | "黄色" | "黄" => Some(("amber", rest)),
+        "柔红" | "柔粉" | "红色" | "红" => Some(("rose", rest)),
+        "淡紫" | "紫色" | "紫" => Some(("violet", rest)),
+        "晴蓝" | "蓝色" | "蓝" => Some(("sky", rest)),
+        "浅翠" | "绿色" | "绿" => Some(("emerald", rest)),
+        _ => None,
+    }
+}
+
+pub fn clean_highlight_color_and_note(raw_color: &str, raw_note: &str) -> (&'static str, String) {
+    let mut rest = raw_note.trim();
+    let mut inferred: Option<&'static str> = None;
+    while let Some((col, next)) = parse_note_color_prefix(rest) {
+        if inferred.is_none() {
+            inferred = Some(col);
+        }
+        rest = next;
+    }
+    let explicit = raw_color.trim();
+    let final_color = if !explicit.is_empty()
+        && !(explicit.eq_ignore_ascii_case("amber") && inferred.is_some())
+    {
+        normalize_highlight_color(explicit)
+    } else if let Some(col) = inferred {
+        col
+    } else {
+        normalize_highlight_color(explicit)
+    };
+    (final_color, rest.trim().to_string())
+}

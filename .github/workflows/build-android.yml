@@ -37,6 +37,9 @@ jobs:
       - name: Run sip-core unit tests
         working-directory: ext/sip-core
         run: cargo +stable test
+      - name: Run sip-android-jni unit tests
+        working-directory: ext/sip-android-jni
+        run: cargo +stable test --lib
       - name: Build Rust JNI library for Android
         working-directory: ext/sip-android-jni
         env:
@@ -44,9 +47,17 @@ jobs:
         run: |
           cargo +stable install cargo-ndk --locked
           cargo +stable ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../../android/app/src/main/jniLibs build --release
-      - name: Compile debug APK
+      - name: Compile debug APK and run Android JVM tests
         working-directory: android
-        run: gradle --no-daemon :app:assembleDebug
+        run: |
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug; then
+              exit 0
+            fi
+            echo "Gradle attempt $attempt failed, retrying in $((attempt * 10))s..."
+            sleep $((attempt * 10))
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: sip-android-development-debug

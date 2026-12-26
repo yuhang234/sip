@@ -1,16 +1,27 @@
 //! JNI entry points for Sip Android to call shared Rust logic in `sip-core`.
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
+use jni::sys::{jboolean, jdouble, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use sip_core::{parse_feed_xml, parse_opml, sha256_short, PersonalFeed, RssArticle, SipStore};
+use sip_core::{
+    build_obsidian_clipper_markdown, export_local_sync_bundle, export_opml, extract_article_html,
+    lookup_dict_conn, merge_remote_sync_bundle, open_offline_dict, parse_feed_xml, parse_opml,
+    sha256_short, BookItem, DictEntry, ExtractedArticle, HighlightItem, PersonalFeed, RssArticle,
+    SipStore, StatsOverview, SyncBundle, SyncMergeReport, VocabCardRow,
+};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 static STORE: OnceLock<Mutex<Option<SipStore>>> = OnceLock::new();
+static DICT_CONN: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
 
 fn store_lock() -> &'static Mutex<Option<SipStore>> {
     STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn dict_lock() -> &'static Mutex<Option<Connection>> {
+    DICT_CONN.get_or_init(|| Mutex::new(None))
 }
 
 fn with_store<T>(f: impl FnOnce(&mut SipStore) -> anyhow::Result<T>) -> Result<T, String> {
@@ -21,6 +32,16 @@ fn with_store<T>(f: impl FnOnce(&mut SipStore) -> anyhow::Result<T>) -> Result<T
         .as_mut()
         .ok_or_else(|| "SipStore 尚未初始化".to_string())?;
     f(store).map_err(|e| e.to_string())
+}
+
+fn lookup_offline_dict_cached(word: &str) -> Result<Option<DictEntry>, String> {
+    let guard = dict_lock()
+        .lock()
+        .map_err(|_| "离线词典锁已被污染".to_string())?;
+    let Some(conn) = guard.as_ref() else {
+        return Ok(None);
+    };
+    Ok(lookup_dict_conn(conn, word))
 }
 
 #[derive(Serialize)]
@@ -48,11 +69,21 @@ struct SyncFeedResult {
     audio_items: Vec<RssArticle>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractedClipPayload {
+    article_id: String,
+    extracted: ExtractedArticle,
+    obsidian_markdown: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyImport {
     feeds: Vec<PersonalFeed>,
     articles: Vec<RssArticle>,
+    #[serde(default)]
+    books: Vec<BookItem>,
 }
 
 fn import_legacy(store: &mut SipStore, batch: &LegacyImport, now_ms: i64) -> anyhow::Result<usize> {
@@ -68,51 +99,10 @@ fn import_legacy(store: &mut SipStore, batch: &LegacyImport, now_ms: i64) -> any
             store.set_bookmark(&article.id, true, now_ms)?;
         }
     }
-    Ok(batch.articles.len())
-}
-
-/// Idempotent import: a failed batch can be retried without losing read or saved state.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_importLegacyJson(
-    mut env: JNIEnv,
-    _class: JClass,
-    payload: JString,
-    now_ms: jlong,
-) -> jstring {
-    let res = get_string(&mut env, &payload).and_then(|raw| {
-        let batch: LegacyImport = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        with_store(|s| import_legacy(s, &batch, now_ms))
-    });
-    to_jstring(&mut env, res)
-}
-
-#[cfg(test)]
-mod legacy_tests {
-    use super::*;
-
-    #[test]
-    fn retries_preserve_read_and_bookmark_state_without_duplicates() {
-        let mut store = SipStore::open_in_memory().unwrap();
-        let feed = PersonalFeed {
-            id: "feed:test".into(), title: "旧订阅".into(), url: "https://example.org/rss".into(),
-            ..Default::default()
-        };
-        let article = RssArticle {
-            id: "legacy:article".into(), source_id: feed.id.clone(), source_name: feed.title.clone(),
-            origin: "personal".into(), title: "旧文章".into(), link: "https://example.org/1".into(),
-            is_read: true, is_bookmarked: true, ..Default::default()
-        };
-        let batch = LegacyImport { feeds: vec![feed], articles: vec![article] };
-        assert_eq!(import_legacy(&mut store, &batch, 1000).unwrap(), 1);
-        assert_eq!(import_legacy(&mut store, &batch, 2000).unwrap(), 1);
-        let feeds = store.list_feeds().unwrap();
-        assert_eq!(feeds.len(), 1);
-        assert_eq!(feeds[0].article_count, 1);
-        assert_eq!(feeds[0].unread_count, 0);
-        let saved = store.list_articles(None, true, 10).unwrap();
-        assert_eq!(saved.len(), 1);
-        assert!(saved[0].is_read);
+    for book in &batch.books {
+        store.upsert_book(book)?;
     }
+    Ok(batch.articles.len() + batch.books.len())
 }
 
 fn to_jstring<T: Serialize>(env: &mut JNIEnv, result: Result<T, String>) -> jstring {
@@ -142,6 +132,20 @@ fn get_string(env: &mut JNIEnv, input: &JString) -> Result<String, String> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_importLegacyJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    payload: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = get_string(&mut env, &payload).and_then(|raw| {
+        let batch: LegacyImport = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        with_store(|s| import_legacy(s, &batch, now_ms))
+    });
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_parseOpmlJson(
     mut env: JNIEnv,
     _class: JClass,
@@ -149,6 +153,18 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_parseOpmlJson(
 ) -> jstring {
     let res = get_string(&mut env, &xml)
         .and_then(|raw| parse_opml(&raw).map_err(|e| e.to_string()));
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_exportOpmlJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = with_store(|s| {
+        let feeds = s.list_feeds()?;
+        Ok(export_opml(&feeds))
+    });
     to_jstring(&mut env, res)
 }
 
@@ -184,8 +200,16 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_initStoreJson(
     db_path: JString,
 ) -> jstring {
     let res = (|| -> Result<bool, String> {
-        let path = get_string(&mut env, &db_path)?;
-        let store = SipStore::open(Path::new(&path)).map_err(|e| e.to_string())?;
+        let path_str = get_string(&mut env, &db_path)?;
+        let path = Path::new(&path_str);
+        let store = SipStore::open(path).map_err(|e| e.to_string())?;
+        if let Some(data_dir) = path.parent() {
+            if let Ok(conn) = open_offline_dict(data_dir) {
+                if let Ok(mut dguard) = dict_lock().lock() {
+                    *dguard = Some(conn);
+                }
+            }
+        }
         let mut guard = store_lock()
             .lock()
             .map_err(|_| "SipStore 锁已被污染".to_string())?;
@@ -267,6 +291,7 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_importOpmlToStoreJson(
                     site_url: e.site_url,
                     feed_kind: "rss".to_string(),
                     created_at: now_ms,
+                    updated_at: now_ms,
                     ..Default::default()
                 };
                 s.upsert_feed(&feed)?;
@@ -313,7 +338,7 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_listArticlesJson(
         let sid = get_string(&mut env, &source_id)?;
         let filter = if sid.trim().is_empty() { None } else { Some(sid.as_str()) };
         let bm = bookmarked_only == JNI_TRUE;
-        let lim = limit.max(1).min(500) as usize;
+        let lim = limit.clamp(1, 500) as usize;
         with_store(|s| s.list_articles(filter, bm, lim))
     })();
     to_jstring(&mut env, res)
@@ -328,7 +353,7 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_searchArticlesJson(
 ) -> jstring {
     let res = (|| -> Result<Vec<RssArticle>, String> {
         let q = get_string(&mut env, &query)?;
-        let lim = limit.max(1).min(200) as usize;
+        let lim = limit.clamp(1, 200) as usize;
         with_store(|s| s.search_articles(&q, lim))
     })();
     to_jstring(&mut env, res)
@@ -405,6 +430,67 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_saveClipJson(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_extractAndSaveWebClipJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    raw_html: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<ExtractedClipPayload, String> {
+        let link = get_string(&mut env, &url)?;
+        let html = get_string(&mut env, &raw_html)?;
+        let extracted = extract_article_html(&html, &link).map_err(|e| e.to_string())?;
+        let obsidian_markdown =
+            build_obsidian_clipper_markdown(&extracted, &extracted.content_markdown, &["clippings"]);
+        let key = format!("clip:{}", sha256_short(link.trim()));
+        let summary: String = extracted
+            .excerpt
+            .clone()
+            .unwrap_or_else(|| extracted.text_content.chars().take(220).collect());
+        let article = RssArticle {
+            id: key.clone(),
+            source_id: "clip:web".to_string(),
+            source_name: extracted
+                .site_name
+                .clone()
+                .unwrap_or_else(|| "网页剪藏".to_string()),
+            origin: "personal".to_string(),
+            title: extracted.title.clone(),
+            summary,
+            link: extracted.url.clone(),
+            image: extracted.lead_image.clone(),
+            published_ts: now_ms,
+            content_html: Some(extracted.content_html.clone()),
+            ..Default::default()
+        };
+        with_store(|s| {
+            s.upsert_articles(&[article], now_ms)?;
+            s.set_bookmark(&key, true, now_ms)?;
+            Ok(())
+        })?;
+        Ok(ExtractedClipPayload {
+            article_id: key,
+            extracted,
+            obsidian_markdown,
+        })
+    })();
+    to_jstring(&mut env, res)
+}
+
+// ── Offline Dictionary & Vocabulary ──────────────────────────────────────────
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_lookupDictJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+) -> jstring {
+    let res = get_string(&mut env, &word).and_then(|w| lookup_offline_dict_cached(&w));
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_upsertWordJson(
     mut env: JNIEnv,
     _class: JClass,
@@ -413,11 +499,22 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_upsertWordJson(
     meaning: JString,
     now_ms: jlong,
 ) -> jstring {
-    let res = (|| -> Result<sip_core::VocabCardRow, String> {
+    let res = (|| -> Result<VocabCardRow, String> {
         let w = get_string(&mut env, &word)?;
         let ctx = get_string(&mut env, &context)?;
-        let m = get_string(&mut env, &meaning)?;
-        with_store(|s| s.upsert_word(&w, &ctx, &m, now_ms))
+        let mut m = get_string(&mut env, &meaning)?;
+        let mut ipa = String::new();
+        let mut tag = String::new();
+        let mut target_word = w.clone();
+        if let Ok(Some(entry)) = lookup_offline_dict_cached(&w) {
+            target_word = entry.lemma;
+            ipa = entry.ipa;
+            tag = entry.tag_label;
+            if m.trim().is_empty() {
+                m = entry.meaning;
+            }
+        }
+        with_store(|s| s.upsert_word_with_meta(&target_word, &ctx, &m, &ipa, &tag, now_ms))
     })();
     to_jstring(&mut env, res)
 }
@@ -430,7 +527,7 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_reviewWordJson(
     grade: jint,
     now_ms: jlong,
 ) -> jstring {
-    let res = (|| -> Result<sip_core::VocabCardRow, String> {
+    let res = (|| -> Result<VocabCardRow, String> {
         let w = get_string(&mut env, &word)?;
         let g = grade.clamp(1, 4) as u8;
         with_store(|s| s.review_word(&w, g, now_ms))
@@ -459,4 +556,284 @@ pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_deleteWordJson(
         Ok(true)
     })();
     to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_exportWordsCsvJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = with_store(|s| s.export_words_csv());
+    to_jstring(&mut env, res)
+}
+
+// ── Books & Highlights ───────────────────────────────────────────────────────
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_upsertBookJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    title: JString,
+    format: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<BookItem, String> {
+        let u = get_string(&mut env, &uri)?;
+        let ttl = get_string(&mut env, &title)?;
+        let fmt = get_string(&mut env, &format)?;
+        let id = format!("book:{}", sha256_short(&u));
+        let item = BookItem {
+            id,
+            file_path: u.clone(),
+            file_name: ttl.clone(),
+            format: if fmt.trim().is_empty() { "txt".into() } else { fmt },
+            title: ttl,
+            status: "unread".into(),
+            last_page: 1,
+            source_tag: "saf".into(),
+            added_at: now_ms,
+            ..Default::default()
+        };
+        with_store(|s| {
+            s.upsert_book(&item)?;
+            Ok(item)
+        })
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_updateBookProgressJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    book_id: JString,
+    fraction: jdouble,
+    page: jlong,
+    total_pages: jlong,
+    chapter: JString,
+    add_seconds: jlong,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<bool, String> {
+        let bid = get_string(&mut env, &book_id)?;
+        let ch = get_string(&mut env, &chapter)?;
+        with_store(|s| {
+            s.update_book_progress(&bid, "", fraction, page, total_pages, &ch, add_seconds, now_ms)
+        })?;
+        Ok(true)
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_listBooksJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = with_store(|s| s.list_books());
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_removeBookJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    book_id: JString,
+) -> jstring {
+    let res = (|| -> Result<bool, String> {
+        let bid = get_string(&mut env, &book_id)?;
+        with_store(|s| s.remove_book(&bid))?;
+        Ok(true)
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_addHighlightJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    source_kind: JString,
+    source_id: JString,
+    source_title: JString,
+    source_url: JString,
+    quote_orig: JString,
+    note: JString,
+    color: JString,
+    time_label: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<HighlightItem, String> {
+        let kind = get_string(&mut env, &source_kind)?;
+        let sid = get_string(&mut env, &source_id)?;
+        let stitle = get_string(&mut env, &source_title)?;
+        let surl = get_string(&mut env, &source_url)?;
+        let quote = get_string(&mut env, &quote_orig)?;
+        let n = get_string(&mut env, &note)?;
+        let c = get_string(&mut env, &color)?;
+        let tlabel = get_string(&mut env, &time_label)?;
+        with_store(|s| {
+            s.add_highlight(&kind, &sid, &stitle, "", &surl, &quote, &n, &c, &tlabel, now_ms)
+        })
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_listHighlightsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    source_kind: JString,
+    source_id: JString,
+) -> jstring {
+    let res = (|| -> Result<Vec<HighlightItem>, String> {
+        let k = get_string(&mut env, &source_kind)?;
+        let sid = get_string(&mut env, &source_id)?;
+        let kf = if k.trim().is_empty() { None } else { Some(k.as_str()) };
+        let sf = if sid.trim().is_empty() { None } else { Some(sid.as_str()) };
+        with_store(|s| s.list_highlights(kf, sf))
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_deleteHighlightJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    highlight_id: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<bool, String> {
+        let hid = get_string(&mut env, &highlight_id)?;
+        with_store(|s| s.delete_highlight(&hid, now_ms))?;
+        Ok(true)
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_exportHighlightsMarkdownJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = with_store(|s| s.export_highlights_markdown());
+    to_jstring(&mut env, res)
+}
+
+// ── Learning Analytics & Multi-Domain WebDAV Sync ────────────────────────────
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_recordHeartbeatJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    modality: JString,
+    item_id: JString,
+    source_id: JString,
+    source_title: JString,
+    item_title: JString,
+    seconds: jdouble,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<bool, String> {
+        let m = get_string(&mut env, &modality)?;
+        let iid = get_string(&mut env, &item_id)?;
+        let sid = get_string(&mut env, &source_id)?;
+        let st = get_string(&mut env, &source_title)?;
+        let it = get_string(&mut env, &item_title)?;
+        let foreign = !it.is_empty() && !it.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        with_store(|s| {
+            s.record_study_heartbeat(&m, &iid, &sid, &st, &it, seconds, foreign, now_ms)
+        })?;
+        Ok(true)
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_getStatsOverviewJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    range: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<StatsOverview, String> {
+        let r = get_string(&mut env, &range)?;
+        with_store(|s| s.get_stats_overview(&r, now_ms))
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_exportSyncBundleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    now_ms: jlong,
+) -> jstring {
+    let res = with_store(|s| export_local_sync_bundle(s, now_ms));
+    to_jstring(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_qiaomu_sip_SipCoreBridge_mergeRemoteSyncBundleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    remote_bundle_json: JString,
+    now_ms: jlong,
+) -> jstring {
+    let res = (|| -> Result<SyncMergeReport, String> {
+        let raw = get_string(&mut env, &remote_bundle_json)?;
+        let remote: SyncBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        with_store(|s| merge_remote_sync_bundle(s, &remote, now_ms))
+    })();
+    to_jstring(&mut env, res)
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn retries_preserve_read_and_bookmark_state_without_duplicates() {
+        let mut store = SipStore::open_in_memory().unwrap();
+        let feed = PersonalFeed {
+            id: "feed:test".into(),
+            title: "旧订阅".into(),
+            url: "https://example.org/rss".into(),
+            ..Default::default()
+        };
+        let article = RssArticle {
+            id: "legacy:article".into(),
+            source_id: feed.id.clone(),
+            source_name: feed.title.clone(),
+            origin: "personal".into(),
+            title: "旧文章".into(),
+            link: "https://example.org/1".into(),
+            is_read: true,
+            is_bookmarked: true,
+            ..Default::default()
+        };
+        let book = BookItem {
+            id: "book:legacy1".into(),
+            file_path: "content://books/legacy.epub".into(),
+            file_name: "legacy.epub".into(),
+            format: "epub".into(),
+            title: "旧书籍".into(),
+            ..Default::default()
+        };
+        let batch = LegacyImport {
+            feeds: vec![feed],
+            articles: vec![article],
+            books: vec![book],
+        };
+        assert_eq!(import_legacy(&mut store, &batch, 1000).unwrap(), 2);
+        assert_eq!(import_legacy(&mut store, &batch, 2000).unwrap(), 2);
+        let feeds = store.list_feeds().unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].article_count, 1);
+        assert_eq!(feeds[0].unread_count, 0);
+        let saved = store.list_articles(None, true, 10).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].is_read);
+        assert_eq!(store.list_books().unwrap().len(), 1);
+    }
 }

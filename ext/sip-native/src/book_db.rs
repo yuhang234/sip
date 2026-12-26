@@ -46,67 +46,7 @@ const STARTER_BOOKS_DATA: &[(&str, &[u8], &[u8])] = &[
     ),
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BookItem {
-    pub id: String,
-    pub file_path: String,
-    pub file_name: String,
-    pub format: String,
-    pub file_size: i64,
-    pub file_hash: String,
-    pub title: String,
-    pub author: String,
-    pub language: String,
-    pub cover_path: Option<String>,
-    /// "unread" | "reading" | "finished"
-    pub status: String,
-    pub progress_fraction: f64,
-    pub last_cfi: String,
-    pub last_page: i64,
-    pub total_pages: i64,
-    pub current_chapter: String,
-    pub reading_seconds: i64,
-    pub is_starter: bool,
-    pub starter_id: Option<String>,
-    pub linked_only: bool,
-    pub source_tag: String,
-    pub added_at: i64,
-    pub last_read_at: i64,
-    #[serde(default)]
-    pub highlight_count: i64,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub tags: String,
-    #[serde(default)]
-    pub publisher: String,
-    #[serde(default)]
-    pub isbn: String,
-    #[serde(default)]
-    pub rating: f64,
-    #[serde(default)]
-    pub audio_path: String,
-    #[serde(default)]
-    pub sync_status: String,
-    #[serde(default)]
-    pub remote_path: String,
-    #[serde(default)]
-    pub meta_updated_at: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BookBookmark {
-    pub id: String,
-    pub book_id: String,
-    pub label: String,
-    pub cfi: String,
-    pub page: i64,
-    pub fraction: f64,
-    pub chapter: String,
-    pub created_at: i64,
-}
+pub use sip_core::{supported_book_format, BookBookmark, BookItem};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -304,23 +244,6 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     hex::encode(h.finalize())
-}
-
-pub fn supported_book_format(ext: &str) -> Option<&'static str> {
-    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "epub" => Some("epub"),
-        "pdf" => Some("pdf"),
-        "mobi" => Some("mobi"),
-        "azw" => Some("azw"),
-        "azw3" => Some("azw3"),
-        "fb2" => Some("fb2"),
-        "fbz" => Some("fbz"),
-        "cbz" => Some("cbz"),
-        "md" | "markdown" => Some("md"),
-        "txt" => Some("txt"),
-        "html" | "htm" => Some("html"),
-        _ => None,
-    }
 }
 
 pub struct BookDb {

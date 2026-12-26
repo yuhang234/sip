@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub use sip_core::{
-    default_qiaomu_subscribed, PersonalFeed, QiaomuSource, RssArticle, FEATURED_WECHAT_IDS,
+    clean_highlight_color_and_note, default_qiaomu_subscribed, normalize_highlight_color,
+    HighlightItem, PersonalFeed, QiaomuSource, RssArticle, FEATURED_WECHAT_IDS,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,34 +35,6 @@ pub struct AmbientArticleCandidate {
     /// "clip" | "bookmark" | "read_article" | "extension_article"
     pub memory_kind: String,
     pub activity_ts: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HighlightItem {
-    pub id: String,
-    /// "article" | "media" | "book" | "obsidian" | "web_clip" | "weread"
-    pub source_kind: String,
-    pub source_id: String,
-    pub source_title: String,
-    pub source_author: String,
-    pub source_url: String,
-    pub quote_orig: String,
-    pub quote_zh: String,
-    pub note: String,
-    pub time_label: String,
-    pub timestamp_sec: Option<f64>,
-    pub created_at: i64,
-    #[serde(default)]
-    pub color: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub anchor_json: String,
-    #[serde(default)]
-    pub position_order: f64,
-    #[serde(default)]
-    pub external_id: String,
 }
 
 fn default_true() -> bool { true }
@@ -3891,61 +3864,6 @@ pub struct HnDiscussionRow {
     pub comments_status: String,
     pub source_mode: String,
     pub fetched_at: i64,
-}
-
-/// Normalizes any color token or Chinese label into Sip's canonical 5-color palette
-/// matching WeRead 1:1 (`amber` 黄, `rose` 红, `violet` 紫, `sky` 蓝, `emerald` 绿).
-pub fn normalize_highlight_color(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rose" | "red" | "pink" | "coral" | "crimson" | "柔红" | "柔粉" | "红色" | "红" => "rose",
-        "violet" | "purple" | "lavender" | "plum" | "淡紫" | "紫色" | "紫" => "violet",
-        "sky" | "blue" | "cyan" | "indigo" | "晴蓝" | "蓝色" | "蓝" => "sky",
-        "emerald" | "green" | "olive" | "sage" | "mint" | "浅翠" | "绿色" | "绿" => "emerald",
-        "amber" | "yellow" | "orange" | "gold" | "暖黄" | "黄色" | "黄" | "" => "amber",
-        _ => "amber",
-    }
-}
-
-fn parse_note_color_prefix(s: &str) -> Option<(&'static str, &str)> {
-    let trimmed = s.trim_start();
-    if !trimmed.starts_with('[') {
-        return None;
-    }
-    let end = trimmed.find(']')?;
-    let inner = trimmed[1..end].trim();
-    let rest = trimmed[end + 1..].trim_start();
-    if let Some(code) = inner.strip_prefix("color:") {
-        return Some((normalize_highlight_color(code), rest));
-    }
-    match inner {
-        "暖黄" | "黄色" | "黄" => Some(("amber", rest)),
-        "柔红" | "柔粉" | "红色" | "红" => Some(("rose", rest)),
-        "淡紫" | "紫色" | "紫" => Some(("violet", rest)),
-        "晴蓝" | "蓝色" | "蓝" => Some(("sky", rest)),
-        "浅翠" | "绿色" | "绿" => Some(("emerald", rest)),
-        _ => None,
-    }
-}
-
-/// Extracts canonical color ID and strips any legacy `[color:xxx]` or `[暖黄]` tag prefix(es) from `note`.
-pub fn clean_highlight_color_and_note(raw_color: &str, raw_note: &str) -> (&'static str, String) {
-    let mut rest = raw_note.trim();
-    let mut inferred: Option<&'static str> = None;
-    while let Some((col, next)) = parse_note_color_prefix(rest) {
-        if inferred.is_none() {
-            inferred = Some(col);
-        }
-        rest = next;
-    }
-    let explicit = raw_color.trim();
-    let final_color = if !explicit.is_empty() && !(explicit.eq_ignore_ascii_case("amber") && inferred.is_some()) {
-        normalize_highlight_color(explicit)
-    } else if let Some(col) = inferred {
-        col
-    } else {
-        normalize_highlight_color(explicit)
-    };
-    (final_color, rest.trim().to_string())
 }
 
 #[test]

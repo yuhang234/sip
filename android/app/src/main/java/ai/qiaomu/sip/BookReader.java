@@ -1,20 +1,20 @@
 package ai.qiaomu.sip;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.text.Html;
-import android.view.View;
+import android.webkit.WebView;
 import android.widget.Button;
-import android.widget.ImageView;
 import android.widget.EditText;
-import android.app.AlertDialog;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.webkit.WebView;
+import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -28,28 +28,66 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
-/** Local PDF raster pages and EPUB chapter text, with no remote scripts or external file reads. */
+/** Local PDF raster pages and EPUB chapter text, synced with shared `sip-core` book progress and highlights. */
 final class BookReader {
     private final Activity activity;
     private final LinearLayout view;
     private final Runnable back;
+    private final SipAppearance.Palette palette;
     private PdfRenderer pdf;
     private ParcelFileDescriptor descriptor;
+    private String bookId;
+    private String bookTitle;
     private String pdfKey;
     private String epubKey;
     private WebView chapterView;
-    BookReader(Activity activity, LinearLayout view, Runnable back) {
-        this.activity = activity; this.view = view; this.back = back;
+    private long openedAtMs;
+
+    BookReader(Activity activity, LinearLayout view, Runnable back,
+               SipAppearance.Palette palette, String bookId, String bookTitle) {
+        this.activity = activity;
+        this.view = view;
+        this.back = back;
+        this.palette = palette;
+        this.bookId = bookId == null ? "" : bookId;
+        this.bookTitle = bookTitle == null ? "本地书籍" : bookTitle;
+        this.openedAtMs = System.currentTimeMillis();
     }
+
     private void button(String label, Runnable action) {
-        Button button = new Button(activity); button.setText(label); button.setOnClickListener(v -> action.run());
+        Button button = new Button(activity);
+        button.setText(label);
+        button.setOnClickListener(v -> action.run());
         view.addView(button);
     }
+
     private void caption(String label) {
-        TextView text = new TextView(activity); text.setText(label); text.setTextSize(19);
-        text.setTextColor(0xff282828); text.setPadding(18, 20, 18, 20);
-        text.setTextIsSelectable(true); view.addView(text);
+        TextView text = new TextView(activity);
+        text.setText(label);
+        text.setTextSize(18);
+        text.setTextColor(palette.ink);
+        text.setPadding(18, 18, 18, 18);
+        text.setTextIsSelectable(true);
+        view.addView(text);
     }
+
+    private long flushElapsedSeconds() {
+        long now = System.currentTimeMillis();
+        long secs = Math.max(0L, Math.min(600L, (now - openedAtMs) / 1000L));
+        openedAtMs = now;
+        return secs;
+    }
+
+    private void syncCoreProgress(double fraction, long page, long totalPages, String chapter) {
+        if (!SipCoreBridge.isStoreReady() || bookId.isEmpty()) return;
+        long addSecs = flushElapsedSeconds();
+        try {
+            SipCoreBridge.updateBookProgress(
+                    bookId, fraction, page, totalPages, chapter, addSecs, System.currentTimeMillis());
+        } catch (Exception ignored) {
+        }
+    }
+
     void openPdf(Uri uri) throws Exception {
         pdfKey = uri.toString();
         descriptor = activity.getContentResolver().openFileDescriptor(uri, "r");
@@ -58,45 +96,97 @@ final class BookReader {
         int saved = activity.getPreferences(Activity.MODE_PRIVATE).getInt(pdfKey + "#position", 0);
         page(Math.max(0, Math.min(saved, pdf.getPageCount() - 1)));
     }
+
     void close() {
-        if (chapterView != null) { chapterView.destroy(); chapterView = null; }
+        if (chapterView != null) {
+            chapterView.destroy();
+            chapterView = null;
+        }
         try { if (pdf != null) pdf.close(); } catch (Exception ignored) {}
         try { if (descriptor != null) descriptor.close(); } catch (Exception ignored) {}
     }
+
     private void page(int number) {
         activity.getPreferences(Activity.MODE_PRIVATE).edit().putInt(pdfKey + "#position", number).apply();
+        int total = pdf.getPageCount();
+        double frac = total > 0 ? (double) (number + 1) / (double) total : 0.0;
+        syncCoreProgress(frac, number + 1L, total, "第 " + (number + 1) + " 页");
+
         view.removeAllViews();
         button("← 书库", () -> { close(); back.run(); });
-        caption("第 " + (number + 1) + " / " + pdf.getPageCount() + " 页");
+        caption(bookTitle + " · 第 " + (number + 1) + " / " + total + " 页");
         try (PdfRenderer.Page page = pdf.openPage(number)) {
             int width = Math.min(1600, Math.max(480, activity.getResources().getDisplayMetrics().widthPixels));
             int height = Math.max(1, width * page.getHeight() / page.getWidth());
             Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             bitmap.eraseColor(Color.WHITE);
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-            ImageView image = new ImageView(activity); image.setImageBitmap(bitmap);
-            image.setAdjustViewBounds(true); view.addView(image, new LinearLayout.LayoutParams(-1, -2));
+            ImageView image = new ImageView(activity);
+            image.setImageBitmap(bitmap);
+            image.setAdjustViewBounds(true);
+            view.addView(image, new LinearLayout.LayoutParams(-1, -2));
         }
         if (number > 0) button("上一页", () -> page(number - 1));
-        if (number + 1 < pdf.getPageCount()) button("下一页", () -> page(number + 1));
+        if (number + 1 < total) button("下一页", () -> page(number + 1));
+
         String key = pdfKey + "#page=" + number;
         String note = activity.getPreferences(Activity.MODE_PRIVATE).getString(key, "");
         if (!note.isEmpty()) caption("页注：" + note);
-        button("记录本机页注", () -> {
-            EditText input = new EditText(activity); input.setText(note);
-            new AlertDialog.Builder(activity).setTitle("第 " + (number + 1) + " 页笔记")
-                    .setView(input).setPositiveButton("保存", (dialog, which) -> {
-                        activity.getPreferences(Activity.MODE_PRIVATE).edit()
-                                .putString(key, input.getText().toString()).apply();
-                        page(number);
-                    }).setNegativeButton("取消", null).show();
-        });
+        button("记录页注与金句", () -> promptBookHighlight("第 " + (number + 1) + " 页", note, savedNote -> {
+            activity.getPreferences(Activity.MODE_PRIVATE).edit().putString(key, savedNote).apply();
+            page(number);
+        }));
+    }
+
+    private interface NoteSavedCallback {
+        void onSaved(String note);
+    }
+
+    private void promptBookHighlight(String posLabel, String defaultNote, NoteSavedCallback cb) {
+        LinearLayout form = new LinearLayout(activity);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(24, 16, 24, 16);
+        EditText quoteInput = new EditText(activity);
+        quoteInput.setHint("摘录原文金句（可选）");
+        EditText noteInput = new EditText(activity);
+        noteInput.setHint("思考批注");
+        noteInput.setText(defaultNote);
+        form.addView(quoteInput);
+        form.addView(noteInput);
+
+        new AlertDialog.Builder(activity)
+                .setTitle(bookTitle + " · " + posLabel)
+                .setView(form)
+                .setPositiveButton("保存", (dialog, which) -> {
+                    String q = quoteInput.getText().toString().trim();
+                    String n = noteInput.getText().toString().trim();
+                    if (SipCoreBridge.isStoreReady() && (!q.isEmpty() || !n.isEmpty())) {
+                        try {
+                            SipCoreBridge.addHighlight(
+                                    "book",
+                                    bookId.isEmpty() ? pdfKey : bookId,
+                                    bookTitle,
+                                    "",
+                                    q,
+                                    n,
+                                    "amber",
+                                    posLabel,
+                                    System.currentTimeMillis());
+                            Toast.makeText(activity, "已同步至共享金句笔记库", Toast.LENGTH_SHORT).show();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (cb != null) cb.onSaved(n);
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     static final class Epub {
         final ArrayList<String> names = new ArrayList<>();
         final ArrayList<String> bodies = new ArrayList<>();
     }
+
     static Epub loadEpub(Activity activity, Uri uri) throws Exception {
         Map<String, byte[]> files = new HashMap<>();
         long total = 0;
@@ -107,7 +197,8 @@ final class BookReader {
             while ((entry = zip.getNextEntry()) != null) {
                 if (entry.isDirectory()) continue;
                 if (entry.getSize() > 4_000_000) throw new IllegalArgumentException("章节过大");
-                ByteArrayOutputStream output = new ByteArrayOutputStream(); int n;
+                ByteArrayOutputStream output = new ByteArrayOutputStream();
+                int n;
                 while ((n = zip.read(buffer)) != -1) {
                     total += n;
                     if (total > 30_000_000 || output.size() + n > 4_000_000)
@@ -140,11 +231,9 @@ final class BookReader {
             byte[] chapter = files.get(joined);
             if (chapter == null) continue;
             String markup = new String(chapter, java.nio.charset.StandardCharsets.UTF_8);
-            // Remove executable markup before converting XHTML to plain selectable text.
             markup = markup.replaceAll("(?is)<(script|style|svg|iframe)\\b[^>]*>.*?</\\1>", "");
             String plain = Html.fromHtml(markup, Html.FROM_HTML_MODE_COMPACT).toString().trim();
             if (!plain.isEmpty()) {
-                // Embedded EPUB images are rendered from this archive only, without web access.
                 java.util.regex.Matcher images = java.util.regex.Pattern.compile("(?i)(<img\\b[^>]*?src\\s*=\\s*['\"])([^'\"]+)(['\"])").matcher(markup);
                 StringBuffer html = new StringBuffer();
                 while (images.find()) {
@@ -163,12 +252,14 @@ final class BookReader {
                     images.appendReplacement(html, java.util.regex.Matcher.quoteReplacement(replacement));
                 }
                 images.appendTail(html);
-                book.names.add("第 " + (book.names.size() + 1) + " 章"); book.bodies.add(html.toString());
+                book.names.add("第 " + (book.names.size() + 1) + " 章");
+                book.bodies.add(html.toString());
             }
         }
         if (book.bodies.isEmpty()) throw new IllegalArgumentException("未找到可阅读的章节");
         return book;
     }
+
     private static Document xml(byte[] bytes) throws Exception {
         if (bytes == null) throw new IllegalArgumentException("EPUB 缺少必要文件");
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
@@ -177,16 +268,28 @@ final class BookReader {
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
         return factory.newDocumentBuilder().parse(new java.io.ByteArrayInputStream(bytes));
     }
+
     void openEpub(Epub book, String key) {
         epubKey = key;
         int saved = activity.getPreferences(Activity.MODE_PRIVATE).getInt(key + "#position", 0);
         showEpub(book, Math.max(0, Math.min(saved, book.bodies.size() - 1)));
     }
+
     private void showEpub(Epub book, int index) {
         activity.getPreferences(Activity.MODE_PRIVATE).edit().putInt(epubKey + "#position", index).apply();
+        int total = book.bodies.size();
+        String chapterLabel = book.names.get(index);
+        double frac = total > 0 ? (double) (index + 1) / (double) total : 0.0;
+        syncCoreProgress(frac, index + 1L, total, chapterLabel);
+
         if (chapterView != null) chapterView.destroy();
-        view.removeAllViews(); button("← 书库", back);
-        caption(book.names.get(index) + " / " + book.bodies.size());
+        view.removeAllViews();
+        button("← 书库", () -> { close(); back.run(); });
+        caption(bookTitle + " · " + chapterLabel + " / " + total);
+
+        String bgHex = String.format(Locale.ROOT, "#%06X", (0xFFFFFF & palette.paper));
+        String fgHex = String.format(Locale.ROOT, "#%06X", (0xFFFFFF & palette.ink));
+
         WebView chapter = new WebView(activity);
         chapterView = chapter;
         chapter.getSettings().setJavaScriptEnabled(false);
@@ -194,11 +297,12 @@ final class BookReader {
         chapter.getSettings().setAllowFileAccess(false);
         chapter.getSettings().setAllowContentAccess(false);
         String html = "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
-                "<style>body{font:18px/1.8 sans-serif;color:#292929;background:#faf8f3;padding:12px}img,svg{max-width:100%;height:auto}</style>" +
+                "<style>body{font:18px/1.8 sans-serif;color:" + fgHex + ";background:" + bgHex + ";padding:12px}img,svg{max-width:100%;height:auto}</style>" +
                 book.bodies.get(index);
         chapter.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
-        view.addView(chapter, new LinearLayout.LayoutParams(-1, (int) (560 * activity.getResources().getDisplayMetrics().density)));
+        view.addView(chapter, new LinearLayout.LayoutParams(-1, (int) (500 * activity.getResources().getDisplayMetrics().density)));
+        button("摘录本章金句与批注", () -> promptBookHighlight(chapterLabel, "", null));
         if (index > 0) button("上一章", () -> showEpub(book, index - 1));
-        if (index + 1 < book.bodies.size()) button("下一章", () -> showEpub(book, index + 1));
+        if (index + 1 < total) button("下一章", () -> showEpub(book, index + 1));
     }
 }
